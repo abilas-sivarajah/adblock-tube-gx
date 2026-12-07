@@ -33,8 +33,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import de.abilas.gxtube.ui.twitch.TwitchAdOverlay
@@ -81,13 +84,18 @@ fun WatchOverlay(inPip: Boolean, fullscreen: Boolean) {
     val n = now
     if (mode != PlayerMode.WATCH || n == null) return
 
+    // Seite des Videos (Scrollstelle, Kommentare, offene Ebene) – bleibt im Mini-Player, Vollbild und Bild-im-Bild
+    val page = rememberWatchPage(n)
+    val zoomed by PlayerZoom.collectAsStateWithLifecycle()
+
     // Videobild: lokal der Player, beim Streamen ein Standbild "Wird auf … abgespielt"
     val surface: @Composable (Modifier, Boolean) -> Unit = { m, compact ->
+        val zoom = fullscreen && zoomed && !compact
         if (remote) CastSurface(n, m, compact)
         else if (n.video.isTwitch) Box(m) {
-            PlayerSurface(Modifier.fillMaxSize())
+            PlayerSurface(Modifier.fillMaxSize(), zoom = zoom)
             TwitchAdOverlay(compact)
-        } else PlayerSurface(m)
+        } else PlayerSurface(m, zoom = zoom)
     }
 
     if (inPip) {
@@ -101,7 +109,12 @@ fun WatchOverlay(inPip: Boolean, fullscreen: Boolean) {
 
     val progress = remember { Animatable(if (expanded) 1f else 0f) }
     val scope = rememberCoroutineScope()
-    LaunchedEffect(expanded) { progress.animateTo(if (expanded) 1f else 0f, tween(250)) }
+    val focus = LocalFocusManager.current
+    LaunchedEffect(expanded) {
+        // Minimiert: Tastatur (z. B. vom Twitch-Chat) zu – die Seite selbst bleibt erhalten
+        if (!expanded) focus.clearFocus(force = true)
+        progress.animateTo(if (expanded) 1f else 0f, tween(250))
+    }
 
     BackHandler(enabled = fullscreen) { PlayerController.requestFullscreen(false) }
     BackHandler(enabled = expanded && !fullscreen) { PlayerController.expanded.value = false }
@@ -171,13 +184,24 @@ fun WatchOverlay(inPip: Boolean, fullscreen: Boolean) {
         val playerW = lerp(miniPlayerW, fullW, p)
         val playerH = lerp(MiniHeight, expandedPlayerH, p)
 
+        // Aufgeklappt nach oben wischen = Vollbild (wie in der YouTube-App)
+        var pullUp by remember { mutableFloatStateOf(0f) }
+        val fullscreenAt = with(density) { 64.dp.toPx() }
         val dragState = rememberDraggableState { delta ->
+            if (progress.value >= 1f && delta < 0f) pullUp -= delta
             scope.launch { progress.snapTo((progress.value - delta / rangePx).coerceIn(0f, 1f)) }
         }
         val dragModifier = Modifier.draggable(
             state = dragState,
             orientation = Orientation.Vertical,
+            onDragStarted = { pullUp = 0f },
             onDragStopped = { velocity ->
+                if (progress.value >= 1f && pullUp > fullscreenAt) {
+                    pullUp = 0f
+                    PlayerController.requestFullscreen(true)
+                    return@draggable
+                }
+                pullUp = 0f
                 val target = when {
                     velocity > 1200f -> 0f
                     velocity < -1200f -> 1f
@@ -204,16 +228,15 @@ fun WatchOverlay(inPip: Boolean, fullscreen: Boolean) {
                     .background(Color.Black),
             )
 
-            // Details unter dem Video
-            if (p > 0.01f) {
-                Box(
-                    Modifier
-                        .padding(top = playerTop + playerH)
-                        .fillMaxSize()
-                        .alpha(p),
-                ) {
-                    if (n.video.isTwitch) TwitchWatchDetails(n) else WatchDetails(n)
-                }
+            // Details unter dem Video – auch im Mini-Player aufgebaut (dann ohne Höhe), damit beim Aufklappen
+            // nichts neu lädt und die Scrollstelle bleibt
+            Box(
+                Modifier
+                    .padding(top = playerTop + playerH)
+                    .fillMaxSize()
+                    .alpha(p),
+            ) {
+                if (n.video.isTwitch) TwitchWatchDetails(n) else WatchDetails(n, page)
             }
 
             // Mini-Player: Titel + Knöpfe
@@ -247,6 +270,7 @@ fun WatchOverlay(inPip: Boolean, fullscreen: Boolean) {
                         fullscreen = false,
                         onMinimize = { PlayerController.expanded.value = false },
                         onFullscreen = { PlayerController.requestFullscreen(it) },
+                        onChapters = if (n.video.isTwitch) null else ({ page.open(WatchPanel.CHAPTERS) }),
                     )
                 } else {
                     Box(

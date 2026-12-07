@@ -669,6 +669,12 @@ object PlayerController {
         player.setPlaybackSpeed(value)
     }
 
+    /** Gedrückt halten: kurz schneller (z. B. 2×), ohne die gewählte Geschwindigkeit zu ändern. null = wieder normal. */
+    fun boostSpeed(value: Float?) {
+        if (_remote.value) return
+        player.setPlaybackSpeed(value ?: _speed.value)
+    }
+
     /**
      * Qualität fest wählen ([height] > 0) oder automatisch (0: nach Leitung, höchstens wie eingestellt). Steckt die
      * Stufe schon in der Quelle (fast immer), wechselt nur die Spur – ohne Neuladen, das Bild läuft weiter.

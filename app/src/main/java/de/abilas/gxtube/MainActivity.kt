@@ -128,7 +128,14 @@ class MainActivity : ComponentActivity() {
             when {
                 vod.isNotEmpty() -> PlayerController.play(VideoItem(id = "twitch-vod:$vod", title = ""))
                 login !in TWITCH_PAGES -> IntentRouter.pending.value = "twitch-channel:$login"
+                // twitch.tv/directory usw.: wenigstens die Twitch-Startseite
+                else -> IntentRouter.pending.value = "route:twitch"
             }
+            return
+        }
+        // twitch.tv ohne Pfad
+        if (Regex("""^https?://(?:www\.|m\.)?twitch\.tv/?(?:[?#].*)?$""").matches(url)) {
+            IntentRouter.pending.value = "route:twitch"
             return
         }
         val id = videoIdOf(url)

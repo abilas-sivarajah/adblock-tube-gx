@@ -32,7 +32,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -49,6 +51,24 @@ import de.abilas.gxtube.data.SponsorSegment
 import de.abilas.gxtube.player.PlayerController
 import de.abilas.gxtube.ui.theme.YtColors
 import kotlinx.coroutines.delay
+
+/** Im Vollbild auf den ganzen Bildschirm gezoomt (mit zwei Fingern aufziehen, zuziehen für Originalgröße). */
+val PlayerZoom = kotlinx.coroutines.flow.MutableStateFlow(false)
+
+/** Farben der Abschnitte wie bei SponsorBlock selbst – so erkennt man die Art schon an der Zeitleiste. */
+fun sponsorColor(category: String): Color = when (category) {
+    "sponsor" -> Color(0xFF00D400)
+    "selfpromo" -> Color(0xFFFFFF00)
+    "exclusive_access" -> Color(0xFF008A5C)
+    "interaction" -> Color(0xFFCC00FF)
+    "intro" -> Color(0xFF00FFFF)
+    "outro" -> Color(0xFF0202ED)
+    "preview" -> Color(0xFF008FD6)
+    "music_offtopic" -> Color(0xFFFF9900)
+    "filler" -> Color(0xFF7300FF)
+    "poi_highlight" -> Color(0xFFFF1684)
+    else -> YtColors.Sponsor
+}
 
 /** Videobild des gemeinsamen Players – mit Untertiteln (selbst gezeichnet, siehe [CaptionOverlay]). */
 @Composable
@@ -216,8 +236,9 @@ private fun rememberLocalState(): PlayerUiState {
 }
 
 /**
- * Fortschrittsbalken wie bei YouTube: rot = gesehen, grau = geladen, grün = von SponsorBlock markierte
- * Werbung (gelb: wird stumm geschaltet), Lücken zwischen den Kapiteln, ◆ = Highlight.
+ * Fortschrittsbalken wie bei YouTube: rot = gesehen, grau = geladen, farbig = von SponsorBlock markierte
+ * Abschnitte (Farbe je Art wie bei SponsorBlock), Lücken zwischen den Kapiteln, ◆ = Highlight.
+ * Beim Ziehen gibt es an jeder Kapitelgrenze ein kurzes Rütteln.
  */
 @Composable
 fun SeekBar(
@@ -234,6 +255,18 @@ fun SeekBar(
 ) {
     var drag by remember { mutableStateOf<Float?>(null) }
     val currentDuration by rememberUpdatedState(duration)
+    val currentChapters by rememberUpdatedState(chapters)
+    val haptics = LocalHapticFeedback.current
+    // Kapitel unter dem Finger – wechselt es beim Ziehen, rüttelt es kurz
+    var dragChapter by remember { mutableIntStateOf(-1) }
+    fun chapterTick(f: Float) {
+        val d = currentDuration
+        if (d <= 0 || currentChapters.size < 2) return
+        val ms = (f * d).toLong()
+        val i = currentChapters.indexOfLast { it.startMs <= ms }
+        if (dragChapter != -1 && i != dragChapter) haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+        dragChapter = i
+    }
     val fraction = drag ?: if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
     val bufferedFraction = if (duration > 0) (buffered.toFloat() / duration).coerceIn(0f, 1f) else 0f
     Box(
@@ -250,6 +283,8 @@ fun SeekBar(
                 detectHorizontalDragGestures(
                     onDragStart = { off ->
                         drag = (off.x / size.width).coerceIn(0f, 1f)
+                        dragChapter = -1
+                        chapterTick(drag!!)
                         onScrub((drag!! * currentDuration).toLong())
                     },
                     onDragEnd = {
@@ -264,6 +299,7 @@ fun SeekBar(
                 ) { change, _ ->
                     change.consume()
                     drag = (change.position.x / size.width).coerceIn(0f, 1f)
+                    chapterTick(drag!!)
                     onScrub((drag!! * currentDuration).toLong())
                 }
             },
@@ -280,7 +316,7 @@ fun SeekBar(
                 segments.forEach { s ->
                     val x0 = w * (s.startMs.toFloat() / duration).coerceIn(0f, 1f)
                     val x1 = w * (s.endMs.toFloat() / duration).coerceIn(0f, 1f)
-                    drawRect(if (s.isMute) Color(0xFFFFD400) else YtColors.Sponsor, Offset(x0, y), Size((x1 - x0).coerceAtLeast(2f), track))
+                    drawRect(sponsorColor(s.category), Offset(x0, y), Size((x1 - x0).coerceAtLeast(2f), track))
                 }
             }
             drawRoundRect(YtColors.Red, Offset(0f, y), Size(w * fraction, track), r)
@@ -304,7 +340,7 @@ fun SeekBar(
                         lineTo(cx - d, cy)
                         close()
                     }
-                    drawPath(path, Color(0xFFFF70FF))
+                    drawPath(path, sponsorColor("poi_highlight"))
                 }
             }
             if (active) {

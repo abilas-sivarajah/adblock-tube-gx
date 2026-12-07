@@ -130,4 +130,17 @@ class OnlineSmokeTest {
             "${sb.segments.size} Abschnitte, Highlight ${sb.highlightMs}, ganzes Video: ${sb.fullLabel}"
         }
     }
+
+    @Test
+    fun commentsNewestFirst() = runBlocking {
+        val url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+        report("Kommentare Top") {
+            val r = runBlocking { YouTubeRepo.comments(url) }
+            "${r.count} gesamt, erste: ${r.page.items.take(3).joinToString { it.date }}"
+        }
+        report("Kommentare Neueste") {
+            val page = runBlocking { YouTubeRepo.newestComments(url) }
+            if (page == null) "kein Sortiermenü" else "${page.items.size} geladen, erste: ${page.items.take(5).joinToString { it.date }}, weitere: ${page.loadMore != null}"
+        }
+    }
 }

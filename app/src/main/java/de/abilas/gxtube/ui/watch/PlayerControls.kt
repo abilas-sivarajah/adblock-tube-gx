@@ -1,11 +1,27 @@
 package de.abilas.gxtube.ui.watch
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.media.AudioManager
+import android.provider.Settings
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,27 +38,35 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.outlined.Chat
-import androidx.compose.material.icons.outlined.SpeakerNotesOff
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.outlined.Audiotrack
+import androidx.compose.material.icons.outlined.BrightnessMedium
 import androidx.compose.material.icons.outlined.ClosedCaptionOff
 import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.HighQuality
+import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Loop
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Slideshow
+import androidx.compose.material.icons.outlined.SpeakerNotesOff
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -51,6 +75,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -60,16 +85,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
 import de.abilas.gxtube.cast.Cast
+import de.abilas.gxtube.data.SponsorBlock
 import de.abilas.gxtube.player.NowPlaying
 import de.abilas.gxtube.player.PlayerController
 import de.abilas.gxtube.player.StreamResolver
@@ -77,6 +110,7 @@ import de.abilas.gxtube.ui.cast.CastButton
 import de.abilas.gxtube.ui.theme.Yt
 import de.abilas.gxtube.util.Fmt
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 /** Untertitel in der eingestellten Sprache (von Hand erstellte zuerst), sonst die ersten von Hand erstellten. */
 private fun preferredCaption(tracks: List<StreamResolver.CaptionTrack>): StreamResolver.CaptionTrack? {
@@ -86,7 +120,12 @@ private fun preferredCaption(tracks: List<StreamResolver.CaptionTrack>): StreamR
         ?: tracks.firstOrNull { !it.auto } ?: tracks.firstOrNull()
 }
 
-/** Bedienelemente über dem Video – Aufbau wie in der YouTube-App. */
+/**
+ * Bedienelemente über dem Video – Aufbau und Gesten wie in der YouTube-App:
+ * tippen = Bedienung ein/aus, doppelt tippen = ±10 s, gedrückt halten = 2×. Im Vollbild außerdem
+ * links wischen = Helligkeit, rechts = Lautstärke, Mitte nach unten = Vollbild verlassen,
+ * zwei Finger = Zoom, Schloss = Bildschirm sperren.
+ */
 @Composable
 fun PlayerControls(
     now: NowPlaying,
@@ -94,6 +133,8 @@ fun PlayerControls(
     onMinimize: () -> Unit,
     onFullscreen: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    /** Kapitelliste öffnen (Hochformat: als Ebene unter dem Video); null = hier über dem Video */
+    onChapters: (() -> Unit)? = null,
 ) {
     val ps = rememberPlayerState()
     val remote by PlayerController.remote.collectAsStateWithLifecycle()
@@ -102,7 +143,20 @@ fun PlayerControls(
     var interaction by remember { mutableIntStateOf(0) }
     var scrub by remember { mutableStateOf<Long?>(null) }
     var seekFeedback by remember { mutableStateOf<Pair<Int, Int>?>(null) } // Richtung, Zähler
+    var seekTick by remember { mutableIntStateOf(0) }
     var showSettings by remember { mutableStateOf(false) }
+    var showChapterList by remember { mutableStateOf(false) }
+    // Gesten
+    var boost by remember { mutableStateOf(false) }
+    var locked by remember { mutableStateOf(false) }
+    var unlockHint by remember { mutableIntStateOf(0) }
+    var level by remember { mutableStateOf<LevelHint?>(null) }
+    var levelDragging by remember { mutableStateOf(false) }
+    var zoomHint by remember { mutableStateOf<String?>(null) }
+    val haptics = LocalHapticFeedback.current
+    val context = LocalContext.current
+    val levels = remember(context) { SystemLevels(context.findActivity()) }
+
     val ended = ps.state == Player.STATE_ENDED
     val chapters = remember(now.info, now.sponsor) { now.chapters }
     val frames = remember(now.info) { bestFrameset(now.info?.previewFrames) }
@@ -121,26 +175,86 @@ fun PlayerControls(
         }
     }
     // Untertitel weichen der Bedienleiste aus (wie bei YouTube)
-    val shown = visible || ended || error != null
+    val shown = !locked && (visible || ended || error != null)
     LaunchedEffect(shown) { PlayerController.controlsShown.value = shown }
-    androidx.compose.runtime.DisposableEffect(Unit) { onDispose { PlayerController.controlsShown.value = false } }
-    LaunchedEffect(seekFeedback) {
+    DisposableEffect(Unit) {
+        onDispose {
+            PlayerController.controlsShown.value = false
+            PlayerController.boostSpeed(null)
+        }
+    }
+    // Helligkeit und Zoom gelten nur im Vollbild – danach wieder wie vorher
+    DisposableEffect(fullscreen) {
+        onDispose {
+            if (fullscreen) {
+                levels.resetBrightness()
+                PlayerZoom.value = false
+            }
+        }
+    }
+    LaunchedEffect(seekTick) {
         if (seekFeedback != null) {
-            delay(700)
+            delay(750)
             seekFeedback = null
         }
+    }
+    LaunchedEffect(level, levelDragging) {
+        if (level != null && !levelDragging) {
+            delay(700)
+            level = null
+        }
+    }
+    LaunchedEffect(zoomHint) {
+        if (zoomHint != null) {
+            delay(1200)
+            zoomHint = null
+        }
+    }
+    LaunchedEffect(unlockHint) {
+        if (unlockHint > 0) {
+            delay(3000)
+            unlockHint = 0
+        }
+    }
+    BackHandler(enabled = showChapterList) { showChapterList = false }
+    // Gesperrt: Zurück entsperrt nicht versehentlich – es zeigt nur, wie es geht
+    BackHandler(enabled = locked) { unlockHint++ }
+
+    fun startBoost() {
+        val p = PlayerController.player
+        // Live geht nicht schneller als live; beim Streamen steuert der PC
+        if (PlayerController.remote.value || p.isCurrentMediaItemLive || !p.isPlaying) return
+        if (PlayerController.speed.value >= 2f) return
+        PlayerController.boostSpeed(2f)
+        boost = true
+        visible = false
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+    }
+
+    fun stopBoost() {
+        if (!boost) return
+        boost = false
+        PlayerController.boostSpeed(null)
     }
 
     Box(
         modifier
             .fillMaxSize()
-            .pointerInput(now.video.id) {
+            .pointerInput(now.video.id, locked) {
                 detectTapGestures(
-                    onTap = {
-                        visible = remote || !visible
-                        interaction++
+                    onPress = {
+                        tryAwaitRelease()
+                        stopBoost()
                     },
-                    onDoubleTap = { off ->
+                    onTap = {
+                        if (locked) {
+                            unlockHint++
+                        } else {
+                            visible = remote || !visible
+                            interaction++
+                        }
+                    },
+                    onDoubleTap = if (locked) null else { off ->
                         // Live nur mit Zeitfenster (YouTube); den Zustand erst jetzt lesen, er kommt nach dem Laden
                         if (PlayerController.player.isCurrentMediaItemLive && !ps.liveDvr) return@detectTapGestures
                         val forward = off.x > size.width / 2
@@ -148,30 +262,91 @@ fun PlayerControls(
                         val prev = seekFeedback
                         val dir = if (forward) 1 else -1
                         seekFeedback = dir to (if (prev?.first == dir) prev.second + 1 else 1)
+                        seekTick++
+                        visible = false
                     },
-                )
-            },
-    ) {
-        // Doppeltipp-Rückmeldung
-        seekFeedback?.let { (dir, count) ->
-            Box(
-                Modifier
-                    .fillMaxHeight()
-                    .fillMaxWidth(0.4f)
-                    .align(if (dir > 0) Alignment.CenterEnd else Alignment.CenterStart)
-                    .background(Color.White.copy(alpha = 0.12f)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    "${if (dir > 0) "+" else "−"}${count * 10} Sekunden",
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
+                    onLongPress = if (locked) null else { _ -> startBoost() },
                 )
             }
+            // Vollbild: links Helligkeit, rechts Lautstärke, in der Mitte nach unten = Vollbild verlassen
+            .pointerInput(fullscreen, locked) {
+                if (!fullscreen || locked) return@pointerInput
+                var kind: LevelKind? = null
+                var value = 0f
+                var pull = 0f
+                val exitAt = 72.dp.toPx()
+                detectVerticalDragGestures(
+                    onDragStart = { off ->
+                        pull = 0f
+                        kind = when {
+                            boost -> null
+                            off.x < size.width * 0.35f -> LevelKind.BRIGHTNESS
+                            off.x > size.width * 0.65f -> LevelKind.VOLUME
+                            else -> null
+                        }
+                        kind?.let {
+                            value = levels.get(it)
+                            level = LevelHint(it, value)
+                            levelDragging = true
+                            visible = false
+                        }
+                    },
+                    onDragEnd = {
+                        if (kind == null && !boost && pull > exitAt) onFullscreen(false)
+                        kind = null
+                        levelDragging = false
+                    },
+                    onDragCancel = {
+                        kind = null
+                        levelDragging = false
+                    },
+                ) { change, dy ->
+                    change.consume()
+                    val k = kind
+                    if (k == null) {
+                        pull += dy
+                    } else {
+                        value = (value - dy / (size.height * 0.8f)).coerceIn(0f, 1f)
+                        levels.set(k, value)
+                        level = LevelHint(k, value)
+                    }
+                }
+            }
+            // Vollbild: mit zwei Fingern aufziehen = Bild füllt den Bildschirm, zuziehen = ganzes Bild
+            .pointerInput(fullscreen, locked) {
+                if (!fullscreen || locked) return@pointerInput
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var zoom = 1f
+                    var multi = false
+                    do {
+                        val event = awaitPointerEvent()
+                        if (event.changes.count { it.pressed } >= 2) {
+                            multi = true
+                            zoom *= event.calculateZoom()
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
+                    if (multi && zoom > 1.12f && !PlayerZoom.value) {
+                        PlayerZoom.value = true
+                        zoomHint = "Auf Bildschirm gezoomt"
+                    } else if (multi && zoom < 0.9f && PlayerZoom.value) {
+                        PlayerZoom.value = false
+                        zoomHint = "Ganzes Bild"
+                    }
+                }
+            },
+    ) {
+        // Doppeltipp-Rückmeldung: Bogen am Rand mit laufenden Pfeilen
+        seekFeedback?.let { (dir, count) ->
+            SeekArc(
+                forward = dir > 0,
+                seconds = count * 10,
+                modifier = Modifier.align(if (dir > 0) Alignment.CenterEnd else Alignment.CenterStart),
+            )
         }
 
-        AnimatedVisibility(visible = visible || ended || error != null, enter = fadeIn(), exit = fadeOut()) {
+        AnimatedVisibility(visible = shown, enter = fadeIn(), exit = fadeOut()) {
             Box(
                 Modifier
                     .fillMaxSize()
@@ -228,6 +403,16 @@ fun PlayerControls(
                                 if (now.caption != null) "Untertitel aus" else "Untertitel",
                                 tint = Color.White,
                             )
+                        }
+                    }
+                    // Vollbild: Bildschirm sperren (z. B. für Kinder – Tippen und Wischen tun dann nichts)
+                    if (fullscreen && !remote) {
+                        IconButton(onClick = {
+                            locked = true
+                            visible = false
+                            unlockHint++
+                        }) {
+                            Icon(Icons.Outlined.LockOpen, "Bildschirm sperren", tint = Color.White)
                         }
                     }
                     IconButton(onClick = {
@@ -324,14 +509,28 @@ fun PlayerControls(
                         )
                         val chapter = chapterAt(chapters, scrub ?: ps.position)
                         if (chapter != null) {
-                            Text(
-                                "  ·  ${chapter.title}",
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
+                            // Kapitelname antippen: alle Kapitel (wie in der YouTube-App)
+                            Row(
+                                Modifier
+                                    .weight(1f, fill = false)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable(onClickLabel = "Kapitel") {
+                                        if (onChapters != null) onChapters() else showChapterList = true
+                                        interaction++
+                                    }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "  ·  ${chapter.title}",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                            }
                         }
                     }
                     Spacer(Modifier.weight(1f))
@@ -390,6 +589,110 @@ fun PlayerControls(
             }
         }
 
+        // Gedrückt halten: 2× schneller
+        AnimatedVisibility(
+            visible = boost,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = if (fullscreen) 24.dp else 12.dp),
+        ) {
+            Row(
+                Modifier
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("2×", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.width(6.dp))
+                RunningArrows(forward = true, count = 2, size = 14.dp)
+            }
+        }
+
+        // Helligkeit / Lautstärke beim Wischen
+        level?.let { hint ->
+            Row(
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 24.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    when {
+                        hint.kind == LevelKind.BRIGHTNESS -> Icons.Outlined.BrightnessMedium
+                        hint.value <= 0f -> Icons.AutoMirrored.Outlined.VolumeOff
+                        else -> Icons.AutoMirrored.Outlined.VolumeUp
+                    },
+                    if (hint.kind == LevelKind.BRIGHTNESS) "Helligkeit" else "Lautstärke",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(Modifier.width(10.dp))
+                Box(
+                    Modifier
+                        .width(120.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color.White.copy(alpha = 0.3f)),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(hint.value)
+                            .background(Color.White),
+                    )
+                }
+            }
+        }
+
+        // Zoom-Hinweis
+        zoomHint?.let { text ->
+            Text(
+                text,
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+            )
+        }
+
+        // Gesperrt: nur der Knopf zum Entsperren (nach dem Antippen kurz zu sehen)
+        AnimatedVisibility(
+            visible = locked && unlockHint > 0,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .padding(start = 24.dp),
+        ) {
+            Row(
+                Modifier
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .clickable(onClickLabel = "Entsperren") {
+                        locked = false
+                        unlockHint = 0
+                        visible = true
+                        interaction++
+                    }
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Filled.Lock, null, tint = Color.White, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Zum Entsperren antippen", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            }
+        }
+
         // Vorschau beim Spulen: Bild, Kapitel, Zeit
         val scrubbing = scrub
         val liveDvr = now.isLive && ps.liveDvr
@@ -407,8 +710,8 @@ fun PlayerControls(
             )
         }
 
-        // Fortschrittsbalken
-        if ((!now.isLive || liveDvr) && ps.duration > 0) {
+        // Fortschrittsbalken (nicht, solange gesperrt)
+        if ((!now.isLive || liveDvr) && ps.duration > 0 && !locked) {
             SeekBar(
                 position = ps.position,
                 duration = ps.duration,
@@ -433,6 +736,38 @@ fun PlayerControls(
                     ),
             )
         }
+
+        // Vollbild: Kapitel als Spalte rechts über dem Video
+        AnimatedVisibility(
+            visible = showChapterList,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.35f))
+                    .clickable(interactionSource = null, indication = null) { showChapterList = false },
+            ) {
+                Column(
+                    Modifier
+                        .align(Alignment.CenterEnd)
+                        .fillMaxHeight()
+                        .fillMaxWidth(if (fullscreen) 0.42f else 1f)
+                        .background(Color(0xF2181818))
+                        .clickable(interactionSource = null, indication = null) {},
+                ) {
+                    Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Kapitel", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { showChapterList = false }) {
+                            Icon(Icons.Filled.Close, "Schließen", tint = Color.White)
+                        }
+                    }
+                    ChaptersList(now, Modifier.weight(1f), dark = true)
+                }
+            }
+        }
     }
 
     if (showSettings) {
@@ -440,8 +775,112 @@ fun PlayerControls(
     }
 }
 
+private enum class LevelKind { BRIGHTNESS, VOLUME }
+
+private data class LevelHint(val kind: LevelKind, val value: Float)
+
+/** Helligkeit (nur dieses Fenster) und Lautstärke (Medien) für die Wischgesten im Vollbild. */
+private class SystemLevels(private val activity: Activity?) {
+    private val audio = activity?.getSystemService(AudioManager::class.java)
+    /** Lautstärke als Bruch – feiner als die Stufen des Systems, damit kleine Wischer nicht verloren gehen */
+    private var volumeFraction = -1f
+
+    fun get(kind: LevelKind): Float = when (kind) {
+        LevelKind.VOLUME -> audio?.let {
+            val max = it.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val now = it.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / max
+            // Eigener feinerer Wert, solange er zur Stufe des Systems passt
+            if (volumeFraction >= 0f && (volumeFraction * max).roundToInt() == (now * max).roundToInt()) volumeFraction else now
+        } ?: 0f
+        LevelKind.BRIGHTNESS -> {
+            val b = activity?.window?.attributes?.screenBrightness ?: -1f
+            if (b >= 0f) b
+            else runCatching { Settings.System.getInt(activity!!.contentResolver, Settings.System.SCREEN_BRIGHTNESS) / 255f }.getOrDefault(0.5f).coerceIn(0f, 1f)
+        }
+    }
+
+    fun set(kind: LevelKind, value: Float) {
+        when (kind) {
+            LevelKind.VOLUME -> audio?.let {
+                volumeFraction = value
+                val max = it.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                runCatching { it.setStreamVolume(AudioManager.STREAM_MUSIC, (value * max).roundToInt().coerceIn(0, max), 0) }
+            }
+            LevelKind.BRIGHTNESS -> activity?.window?.let { w ->
+                w.attributes = w.attributes.apply { screenBrightness = value.coerceIn(0.01f, 1f) }
+            }
+        }
+    }
+
+    fun resetBrightness() {
+        activity?.window?.let { w ->
+            w.attributes = w.attributes.apply { screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE }
+        }
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+/**
+ * Doppeltipp: heller Bogen am Rand wie in der YouTube-App, darin laufende Pfeile und die Sekunden
+ * (mehrmals tippen zählt hoch).
+ */
 @Composable
-private fun CircleButton(icon: ImageVector, label: String, size: androidx.compose.ui.unit.Dp, onClick: () -> Unit) {
+private fun SeekArc(forward: Boolean, seconds: Int, modifier: Modifier) {
+    val shape = remember(forward) {
+        GenericShape { size, _ ->
+            val w = size.width
+            val h = size.height
+            if (forward) addOval(Rect(0f, -h * 0.4f, w * 2.4f, h * 1.4f))
+            else addOval(Rect(-w * 1.4f, -h * 0.4f, w, h * 1.4f))
+        }
+    }
+    Box(
+        modifier
+            .fillMaxHeight()
+            .fillMaxWidth(0.38f)
+            .clip(shape)
+            .background(Color.White.copy(alpha = 0.16f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            RunningArrows(forward, count = 3, size = 18.dp)
+            Spacer(Modifier.height(4.dp))
+            Text("$seconds Sekunden", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+/** ▶▶▶ – leuchten nacheinander auf (rückwärts: ◀◀◀ von rechts nach links). */
+@Composable
+private fun RunningArrows(forward: Boolean, count: Int, size: Dp) {
+    val phase by rememberInfiniteTransition(label = "pfeile").animateFloat(
+        0f,
+        count.toFloat(),
+        infiniteRepeatable(tween(220 * count, easing = LinearEasing)),
+        label = "pfeil",
+    )
+    Row {
+        repeat(count) { i ->
+            val lit = if (forward) i else count - 1 - i
+            Icon(
+                Icons.Filled.PlayArrow,
+                null,
+                tint = Color.White.copy(alpha = if (phase.toInt() == lit) 1f else 0.35f),
+                modifier = Modifier
+                    .size(size)
+                    .graphicsLayer { if (!forward) scaleX = -1f },
+            )
+        }
+    }
+}
+
+@Composable
+private fun CircleButton(icon: ImageVector, label: String, size: Dp, onClick: () -> Unit) {
     Box(
         Modifier
             .size(size)
@@ -454,7 +893,7 @@ private fun CircleButton(icon: ImageVector, label: String, size: androidx.compos
     }
 }
 
-/** Zahnrad-Menü: Qualität, Geschwindigkeit, Wiederholen. */
+/** Zahnrad-Menü: Qualität, Geschwindigkeit, Wiederholen, SponsorBlock-Abschnitte. */
 @Composable
 fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -524,6 +963,42 @@ fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
                     }
                 }
             }
+            // SponsorBlock: alle Abschnitte mit ihrer Farbe auf der Zeitleiste – antippen springt hin
+            "sponsor" -> LazyColumn(Modifier.padding(bottom = 24.dp)) {
+                items(now.segments) { s ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                PlayerController.seekTo(s.startMs)
+                                onDismiss()
+                            }
+                            .padding(horizontal = 20.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.width(36.dp)) {
+                            Box(
+                                Modifier
+                                    .size(12.dp)
+                                    .clip(CircleShape)
+                                    .background(sponsorColor(s.category)),
+                            )
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                SponsorBlock.label(s.category) + if (s.isMute) " (stumm)" else "",
+                                color = Yt.colors.text,
+                                fontSize = 15.sp,
+                            )
+                            Text(
+                                Fmt.durationMs(s.startMs) + " – " + Fmt.durationMs(s.endMs),
+                                color = Yt.colors.textSecondary,
+                                fontSize = 13.sp,
+                            )
+                        }
+                    }
+                }
+            }
             else -> if (remote) Column(Modifier.padding(bottom = 24.dp)) {
                 // Beim Streamen wählt der PC die Qualität selbst
                 SheetRow(Icons.Outlined.Speed, "Wiedergabegeschwindigkeit", detail = if (speed == 1f) "Normal" else "${speed}×".replace('.', ',')) {
@@ -534,7 +1009,7 @@ fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
                     Cast.setAutoplay(!autoplay)
                 }
                 if (now.segments.isNotEmpty()) {
-                    SheetRow(Icons.Outlined.Slideshow, "SponsorBlock", detail = "${now.segments.size} Abschnitte werden am PC übersprungen") {}
+                    SheetRow(Icons.Outlined.Slideshow, "SponsorBlock", detail = "${now.segments.size} Abschnitte werden am PC übersprungen") { page = "sponsor" }
                 }
             } else Column(Modifier.padding(bottom = 24.dp)) {
                 val current = now.options.firstOrNull { it.height == now.height }?.label ?: "${now.height}p"
@@ -565,7 +1040,7 @@ fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
                     PlayerController.player.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
                 }
                 if (now.segments.isNotEmpty()) {
-                    SheetRow(Icons.Outlined.Slideshow, "SponsorBlock", detail = "${now.segments.size} Abschnitte werden übersprungen") {}
+                    SheetRow(Icons.Outlined.Slideshow, "SponsorBlock", detail = "${now.segments.size} Abschnitte werden übersprungen") { page = "sponsor" }
                 }
                 now.sponsor?.highlightMs?.let { h ->
                     SheetRow(Icons.Outlined.Flag, "Zum Highlight springen", detail = Fmt.durationMs(h)) {

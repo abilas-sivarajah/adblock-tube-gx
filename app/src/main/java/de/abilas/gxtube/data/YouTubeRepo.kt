@@ -7,7 +7,11 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import com.grack.nanojson.JsonBuilder
+import com.grack.nanojson.JsonWriter
 import org.schabi.newpipe.extractor.InfoItem
+import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.ListExtractor
 import org.schabi.newpipe.extractor.Page
 import org.schabi.newpipe.extractor.ServiceList
@@ -292,6 +296,30 @@ object YouTubeRepo {
                 CommentsInfo.getMoreItems(service, url, page)
             },
         )
+    }
+
+    /**
+     * Kommentare "Neueste zuerst" (null, wenn YouTube kein Sortiermenü schickt). Die Anzahl kennt schon die
+     * erste Abfrage, darum nur die Liste.
+     */
+    suspend fun newestComments(videoUrl: String): Paged<Comment>? = io {
+        val id = videoIdOf(videoUrl) ?: return@io null
+        val loc = NewPipe.getPreferredLocalization()
+        val country = NewPipe.getPreferredContentCountry()
+        fun next(build: (JsonBuilder<com.grack.nanojson.JsonObject>) -> JsonBuilder<com.grack.nanojson.JsonObject>) =
+            YoutubeParsingHelper.getJsonPostResponse(
+                "next",
+                JsonWriter.string(build(YoutubeParsingHelper.prepareDesktopJsonBuilder(loc, country)).done()).toByteArray(Charsets.UTF_8),
+                loc,
+            )
+        val watch = next { it.value("videoId", id).value("contentCheckOk", true).value("racyCheckOk", true) }
+        val initial = CommentSort.initialToken(watch) ?: return@io null
+        val first = next { it.value("continuation", initial) }
+        val newest = CommentSort.newestToken(first) ?: return@io null
+        val url = "https://www.youtube.com/watch?v=$id"
+        val fetch = { page: Page -> CommentsInfo.getMoreItems(service, url, page) }
+        val p = fetch(Page(url, newest))
+        paged(p.items, p.nextPage, { it.toComment() }, fetch)
     }
 
     suspend fun replies(videoUrl: String, page: Page): Paged<Comment> = io {
