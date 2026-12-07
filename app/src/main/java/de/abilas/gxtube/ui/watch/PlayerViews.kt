@@ -72,7 +72,7 @@ fun sponsorColor(category: String): Color = when (category) {
 
 /** Videobild des gemeinsamen Players – mit Untertiteln (selbst gezeichnet, siehe [CaptionOverlay]). */
 @Composable
-fun PlayerSurface(modifier: Modifier = Modifier, zoom: Boolean = false) {
+fun PlayerSurface(modifier: Modifier = Modifier, zoom: Boolean = false, ambientSource: Boolean = false) {
     val mode = if (zoom) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
     Box(modifier) {
         AndroidView(
@@ -86,13 +86,17 @@ fun PlayerSurface(modifier: Modifier = Modifier, zoom: Boolean = false) {
                     // Untertitel zeichnet CaptionOverlay (YouTubes TTML setzt manche sonst oben ins Bild)
                     subtitleView?.visibility = View.GONE
                     player = PlayerController.player
+                    if (ambientSource) AmbientFrames.attach(this)
                 }
             },
             update = { view ->
                 view.resizeMode = mode
                 if (view.player !== PlayerController.player) view.player = PlayerController.player
             },
-            onRelease = { view -> view.player = null },
+            onRelease = { view ->
+                AmbientFrames.detach(view)
+                view.player = null
+            },
             modifier = Modifier.fillMaxSize(),
         )
         CaptionOverlay(Modifier.align(Alignment.BottomCenter))

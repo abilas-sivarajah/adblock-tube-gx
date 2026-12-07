@@ -254,6 +254,11 @@ fun SettingsScreen() {
 
             item { Header("Design") }
             item { ChoiceRow("Darstellung", themes[s.theme] ?: s.theme) { dialog = "theme" } }
+            item {
+                SwitchRow("Ambient-Modus", "Im dunklen Design leuchten die Farben des Videos weich unter dem Player", s.ambient) {
+                    Library.updateSettings { st -> st.copy(ambient = it) }
+                }
+            }
 
             item { Header("Über") }
             item {

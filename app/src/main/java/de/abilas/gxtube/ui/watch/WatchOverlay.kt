@@ -93,9 +93,9 @@ fun WatchOverlay(inPip: Boolean, fullscreen: Boolean) {
         val zoom = fullscreen && zoomed && !compact
         if (remote) CastSurface(n, m, compact)
         else if (n.video.isTwitch) Box(m) {
-            PlayerSurface(Modifier.fillMaxSize(), zoom = zoom)
+            PlayerSurface(Modifier.fillMaxSize(), zoom = zoom, ambientSource = true)
             TwitchAdOverlay(compact)
-        } else PlayerSurface(m, zoom = zoom)
+        } else PlayerSurface(m, zoom = zoom, ambientSource = true)
     }
 
     if (inPip) {
@@ -227,6 +227,18 @@ fun WatchOverlay(inPip: Boolean, fullscreen: Boolean) {
                     .height(playerTop)
                     .background(Color.Black),
             )
+
+            // Ambient-Modus: Farben des Videos leuchten unter dem Player (nur dunkles Design, nicht beim Streamen)
+            val lib by Library.data.collectAsStateWithLifecycle()
+            if (Yt.colors.isDark && lib.settings.ambient && !remote && p > 0.05f) {
+                AmbientGlow(
+                    Modifier
+                        .padding(top = playerTop + playerH)
+                        .fillMaxWidth()
+                        .height(playerH * 0.9f)
+                        .alpha(p),
+                )
+            }
 
             // Details unter dem Video – auch im Mini-Player aufgebaut (dann ohne Höhe), damit beim Aufklappen
             // nichts neu lädt und die Scrollstelle bleibt

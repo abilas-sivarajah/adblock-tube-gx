@@ -95,6 +95,8 @@ data class Settings(
     val dearrow: Boolean = false,
     /** Return YouTube Dislike: Dislike-Zahl unter dem Video */
     val returnDislike: Boolean = false,
+    /** Ambient-Modus: Farben des Videos leuchten im dunklen Design unter dem Player */
+    val ambient: Boolean = true,
 )
 
 /** Shorts herausfiltern, wenn sie in den Einstellungen ausgeschaltet sind. */
