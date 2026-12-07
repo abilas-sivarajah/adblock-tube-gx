@@ -16,6 +16,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Switch
@@ -57,6 +58,8 @@ private val countries = linkedMapOf(
 private val languages = linkedMapOf("de" to "Deutsch", "en" to "English", "ta" to "தமிழ் (Tamil)", "tr" to "Türkçe")
 private val themes = linkedMapOf("system" to "Wie das System", "dark" to "Dunkel", "light" to "Hell")
 private val twitchLanguages = linkedMapOf("de" to "Auf Deutsch", "en" to "Auf Englisch", "" to "Alle Sprachen")
+
+private val proxyModes = linkedMapOf("fallback" to "Als Notlösung", "always" to "Immer", "off" to "Aus")
 
 private val captionLanguages = linkedMapOf("de" to "Deutsch", "en" to "Englisch", "" to "Erste verfügbare")
 
@@ -182,6 +185,25 @@ fun SettingsScreen() {
                     s.twitchAdSpoofing,
                 ) { Library.updateSettings { st -> st.copy(twitchAdSpoofing = it) } }
             }
+            item { ChoiceRow("Werbefreier Proxy", proxyModes[s.twitchProxyMode] ?: s.twitchProxyMode) { dialog = "twitch-proxy" } }
+            if (s.twitchProxyMode != "off") {
+                item { ChoiceRow("Proxy-Adressen", s.twitchProxyUrl.ifBlank { "luminous.dev (eu, eu2, eu3, as)" }) { dialog = "twitch-proxy-url" } }
+            }
+            item {
+                Text(
+                    "Der Proxy holt die Stream-Playlist über einen Server in einem Land ohne Twitch-Werbung. Über ihn laufen nur die Playlists – das Video, dein Konto und deine Geräte-ID nie. Er sieht aber, welchen Kanal du schaust. „Als Notlösung“ fragt ihn nur, wenn keine eigene Sitzung werbefrei ist.",
+                    fontSize = 13.sp,
+                    color = Yt.colors.textSecondary,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
+            item {
+                SwitchRow(
+                    "Höhere Qualität (bis 1440p, HEVC/AV1)",
+                    "Enhanced Broadcasting: Streams, die es anbieten, in besserer Qualität – wenn das Handy HEVC oder AV1 kann (sonst bleibt es bei H.264). Werbung wird dann verdeckt statt durch ein schwarzes Bild ersetzt. Gilt ab dem nächsten Stream",
+                    s.twitchEnhanced,
+                ) { Library.updateSettings { st -> st.copy(twitchEnhanced = it) } }
+            }
             item { ChoiceRow("Beliebte Streams", twitchLanguages[s.twitchLanguage] ?: s.twitchLanguage) { dialog = "twitch-language" } }
             item {
                 Text(
@@ -287,6 +309,41 @@ fun SettingsScreen() {
         }
         "twitch-language" -> RadioDialog("Beliebte Twitch-Streams", twitchLanguages, s.twitchLanguage, { dialog = null }) { v ->
             Library.updateSettings { it.copy(twitchLanguage = v) }
+        }
+        "twitch-proxy" -> RadioDialog("Werbefreier Proxy", proxyModes, s.twitchProxyMode, { dialog = null }) { v ->
+            Library.updateSettings { it.copy(twitchProxyMode = v) }
+        }
+        "twitch-proxy-url" -> {
+            var text by remember { mutableStateOf(s.twitchProxyUrl) }
+            AlertDialog(
+                onDismissRequest = { dialog = null },
+                title = { Text("Proxy-Adressen") },
+                text = {
+                    Column {
+                        Text(
+                            "Leer: luminous.dev. Mehrere mit Leerzeichen trennen; „{channel}“ steht für den Kanal, sonst …/live/<kanal>. Nur https.",
+                            fontSize = 13.sp,
+                            color = Yt.colors.textSecondary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedTextField(
+                            value = text,
+                            onValueChange = { text = it.take(500) },
+                            placeholder = { Text("https://eu.luminous.dev") },
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        dialog = null
+                        // nur https-Adressen behalten (wie der Werbeblocker sie liest)
+                        val clean = text.split(Regex("[\\s,;]+")).filter { it.startsWith("https://", ignoreCase = true) && it.length > 8 }.joinToString(" ")
+                        Library.updateSettings { it.copy(twitchProxyUrl = clean) }
+                    }) { Text("Speichern") }
+                },
+                dismissButton = { TextButton(onClick = { dialog = null }) { Text("Abbrechen") } },
+            )
         }
         "twitch-logout" -> AlertDialog(
             onDismissRequest = { dialog = null },

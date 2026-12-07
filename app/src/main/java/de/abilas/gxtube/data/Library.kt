@@ -82,6 +82,12 @@ data class Settings(
     val twitchChatTimestamps: Boolean = false,
     /** Twitch-Werbung zuerst als gesehen melden (Ad-Spoofing), sonst übernehmen allein die Ersatz-Sitzungen */
     val twitchAdSpoofing: Boolean = true,
+    /** Playlist-Proxy gegen Werbung: "off", "fallback" (nur wenn keine eigene Sitzung werbefrei ist) oder "always" */
+    val twitchProxyMode: String = "fallback",
+    /** Eigene Proxy-Adressen (mehrere mit Leerzeichen); leer = luminous.dev */
+    val twitchProxyUrl: String = "",
+    /** Twitch in 1440p / HEVC / AV1 anfragen (Enhanced Broadcasting), sonst nur H.264 */
+    val twitchEnhanced: Boolean = false,
     /** Untertitel automatisch einschalten (in [captionLang], "" = erste verfügbare) */
     val captions: Boolean = false,
     val captionLang: String = "de",

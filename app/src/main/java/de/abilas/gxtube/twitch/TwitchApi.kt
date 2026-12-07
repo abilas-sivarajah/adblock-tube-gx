@@ -573,7 +573,8 @@ object TwitchApi {
         "GEOBLOCK" to "Dieser Stream ist in deinem Land nicht verfügbar.",
     )
 
-    fun usherUrl(login: String?, vod: String?, value: String, signature: String): String {
+    /** [enhanced]: auch HEVC und AV1 anfragen (Enhanced Broadcasting, bis 1440p) – ExoPlayer nimmt nur, was das Gerät kann. */
+    fun usherUrl(login: String?, vod: String?, value: String, signature: String, enhanced: Boolean = false): String {
         val base = if (vod != null) "https://usher.ttvnw.net/vod/$vod.m3u8" else "https://usher.ttvnw.net/api/channel/hls/$login.m3u8"
         val params = listOf(
             "allow_source" to "true",
@@ -585,8 +586,9 @@ object TwitchApi {
             "player_backend" to "mediaplayer",
             "playlist_include_framerate" to "true",
             "reassignments_supported" to "true",
-            // Nur H.264: läuft überall, und das schwarze Ersatz-Stück des Werbeblockers ist H.264
-            "supported_codecs" to "avc1",
+            // Standard nur H.264: läuft überall, und das schwarze Ersatz-Stück des Werbeblockers ist H.264 (bei HEVC/AV1
+            // verdeckt er die Werbung stattdessen)
+            "supported_codecs" to if (enhanced) "av1,h265,h264" else "h264",
             "sig" to signature,
             "token" to value,
         )
@@ -612,7 +614,7 @@ object TwitchApi {
                     val code = a["forbiddenReasonCode"].str
                     throw TwitchException(FORBIDDEN[code] ?: "Twitch erlaubt die Wiedergabe nicht (${code ?: "gesperrt"})", code, signIn = code == "UNAUTHORIZED_ENTITLEMENTS" && auth?.invoke() == null)
                 }
-                return TwitchPlayback(usherUrl(login, vod, value, sig), vod == null, login, vod, withAuth)
+                return TwitchPlayback(usherUrl(login, vod, value, sig, de.abilas.gxtube.data.Library.settings.twitchEnhanced), vod == null, login, vod, withAuth)
             } catch (e: Exception) {
                 last = e
             }

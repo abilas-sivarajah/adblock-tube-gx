@@ -36,7 +36,12 @@ object TwitchPlayer {
 
     fun init(context: Context) {
         val app = context.applicationContext
-        adBlock = TwitchAdBlock(Http.client, holdTs = { app.assets.open("twitch_hold.ts").use { it.readBytes() } }, spoofingEnabled = { Library.settings.twitchAdSpoofing }) { e ->
+        adBlock = TwitchAdBlock(
+            Http.client,
+            holdTs = { app.assets.open("twitch_hold.ts").use { it.readBytes() } },
+            spoofingEnabled = { Library.settings.twitchAdSpoofing },
+            proxySettings = { Library.settings.let { TwitchAdBlock.Proxy(it.twitchProxyMode, it.twitchProxyUrl) } },
+        ) { e ->
             _ads.update { s ->
                 when (e) {
                     TwitchAdBlock.Event.AdStart -> s.copy(blocked = s.blocked + 1)
@@ -46,6 +51,7 @@ object TwitchPlayer {
                     is TwitchAdBlock.Event.Bridge -> s.copy(bridge = e.on)
                     is TwitchAdBlock.Event.BackupUsed -> s
                     is TwitchAdBlock.Event.AdSpoofed -> s
+                    is TwitchAdBlock.Event.Summary -> s
                 }
             }
         }

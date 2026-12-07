@@ -111,7 +111,8 @@ class TwitchAdBlockTest {
         assertEquals(null, TwitchApi.loginOfChannelUrl("https://www.youtube.com/channel/UC123"))
         val url = TwitchApi.usherUrl("trymacs", null, "{\"a\":1}", "abc")
         assertTrue(url.startsWith("https://usher.ttvnw.net/api/channel/hls/trymacs.m3u8?"))
-        assertTrue("supported_codecs=avc1" in url && "sig=abc" in url && "token=%7B%22a%22%3A1%7D" in url)
+        assertTrue("supported_codecs=h264" in url && "sig=abc" in url && "token=%7B%22a%22%3A1%7D" in url)
+        assertTrue("supported_codecs=av1%2Ch265%2Ch264" in TwitchApi.usherUrl("trymacs", null, "v", "s", enhanced = true))
     }
 
     @Test

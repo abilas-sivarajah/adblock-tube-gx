@@ -56,7 +56,22 @@ class TwitchAdSkipTest {
         /** Stücke, die eine Sitzung hinter der Live-Kante liegt */
         val lag = HashMap<String, Int>()
         val tokenRequests = ArrayList<String>()
+        /** Token-Anfragen: Sitzung, Abfrage (operationName) und Kopfzeilen */
+        val tokenCalls = ArrayList<Triple<String, String, Map<String, String>>>()
         val adEvents = ArrayList<String>()
+        /** Kopfzeilen der RecordAdEvent-Anfragen */
+        val spoofHeaders = ArrayList<Map<String, String>>()
+        /** Twitch nimmt nur die gespeicherte Abfrage (persistedQuery), nicht den Abfragetext */
+        var rejectTemplate = false
+        /** Ad-Spoofing beendet die Werbung erst nach so vielen Millisekunden */
+        var clearAfterSpoofMs = 0L
+        /** Beginn der Werbung laut Markierung */
+        var adStart = T0
+        /** Playlist-Proxys: Adresse -> "ok" | "ads" | "fail" | "evil" (Playlist mit fremden Adressen) */
+        val proxies = ConcurrentHashMap<String, String>()
+        /** Anfragen an Proxys: Adresse und Kopfzeilen */
+        val proxyCalls = ArrayList<Pair<String, Map<String, String>>>()
+        var usherCalls = 0
 
         fun playlist(session: String): String {
             val end = head - (lag[session] ?: 0)
@@ -66,7 +81,7 @@ class TwitchAdSkipTest {
             val tl = session in tailLive
             if (ad || tl || session in tagsOnly) {
                 b.append(
-                    "#EXT-X-DATERANGE:ID=\"stitched-ad-$head\",CLASS=\"twitch-stitched-ad\",START-DATE=\"${Instant.ofEpochMilli(T0)}\",DURATION=$adSeconds," +
+                    "#EXT-X-DATERANGE:ID=\"stitched-ad-$head\",CLASS=\"twitch-stitched-ad\",START-DATE=\"${Instant.ofEpochMilli(adStart)}\",DURATION=$adSeconds," +
                         "X-TV-TWITCH-AD-RADS-TOKEN=\"rads-token-$session\",X-TV-TWITCH-AD-COMMERCIAL-ID=\"comm-$head\"," +
                         "X-TV-TWITCH-AD-CREATIVE-ID=\"creative-1\",X-TV-TWITCH-AD-LINE-ITEM-ID=\"line-1\",X-TV-TWITCH-AD-ORDER-ID=\"order-1\",X-TV-TWITCH-AD-ROLL-TYPE=\"MIDROLL\"\n",
                 )
@@ -93,11 +108,26 @@ class TwitchAdSkipTest {
         val client: OkHttpClient = OkHttpClient.Builder().addInterceptor(Interceptor { chain ->
             val req = chain.request()
             val url = req.url.toString()
+            val headers = req.headers.toMap()
+            fun answer(code: Int, text: String) = Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(code).message("OK")
+                .body(text.toResponseBody("application/vnd.apple.mpegurl".toMediaType())).build()
+            proxies.keys.firstOrNull { url.startsWith(it) }?.let { base ->
+                synchronized(proxyCalls) { proxyCalls += url to headers }
+                return@Interceptor when (proxies[base]) {
+                    "fail" -> answer(502, "nope")
+                    "evil" -> answer(200, master("proxy").replace("https://video-weaver.example.hls.ttvnw.net", "https://evil.example"))
+                    "ads" -> answer(200, master("proxyads"))
+                    else -> answer(200, master("proxy"))
+                }
+            }
             val body = when {
                 url.startsWith("https://gql.twitch.tv/") -> {
                     val sent = Buffer().also { req.body!!.writeTo(it) }.readUtf8()
                     if (sent.contains("ClientSideAdEventHandling_RecordAdEvent")) {
-                        synchronized(adEvents) { spoofCalls++ }
+                        synchronized(adEvents) {
+                            spoofCalls++
+                            spoofHeaders += headers
+                        }
                         if (slowSpoofMs > 0) Thread.sleep(slowSpoofMs)
                         if (spoofFails) return@Interceptor Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
                             .body("[{\"errors\":[{\"message\":\"service error\"}]}]".toResponseBody("application/json".toMediaType())).build()
@@ -105,21 +135,32 @@ class TwitchAdSkipTest {
                             Regex("\"eventName\":\"([^\"]+)\"").findAll(sent).forEach { adEvents += it.groupValues[1] }
                         }
                         if (spoofClearsNativeAds) ads.remove("native")
+                        if (clearAfterSpoofMs > 0) Thread { Thread.sleep(clearAfterSpoofMs); ads.remove("native") }.start()
                         if (spoofTailLiveNative) {
                             ads.remove("native")
                             tailLive += "native"
                         }
                         "[{\"data\":{\"recordAdEvent\":{\"__typename\":\"RecordAdEventPayload\"}}}]"
                     } else {
-                        val type = Regex("\"playerType\":\"([^\"]+)\"").find(sent)!!.groupValues[1]
+                        val playerType = Regex("\"playerType\":\"([^\"]+)\"").find(sent)!!.groupValues[1]
+                        val type = if (headers["Client-ID"] == TwitchAdBlock.TV_CLIENT) "tv" else playerType
                         val platform = Regex("\"platform\":\"([^\"]+)\"").find(sent)!!.groupValues[1]
+                        val op = Regex("\"operationName\":\"([^\"]+)\"").find(sent)!!.groupValues[1]
+                        synchronized(tokenRequests) { tokenCalls += Triple(type, op, headers) }
+                        if (rejectTemplate && sent.contains("\"query\"")) {
+                            return@Interceptor answer(200, "{\"errors\":[{\"message\":\"PersistedQueryNotFound\"}]}")
+                        }
                         synchronized(tokenRequests) { tokenRequests += "$type/$platform" }
                         "{\"data\":{\"streamPlaybackAccessToken\":{\"value\":\"$type\",\"signature\":\"sig\",\"authorization\":{\"isForbidden\":false}}}}"
                     }
                 }
-                url.contains("usher.ttvnw.net/") -> master(req.url.queryParameter("token")!!)
+                url.contains("usher.ttvnw.net/") -> {
+                    synchronized(proxyCalls) { usherCalls++ }
+                    master(req.url.queryParameter("token")!!)
+                }
                 url.contains("/v1/playlist/") -> {
                     val session = url.substringAfterLast('/').substringBefore("-720")
+                    if (session == "proxyads") ads += session
                     fetched.merge(session, 1, Int::plus)
                     slow[session]?.let { Thread.sleep(it) }
                     playlist(session)
@@ -134,8 +175,23 @@ class TwitchAdSkipTest {
     private val usher = "https://usher.ttvnw.net/api/channel/hls/streamer.m3u8?token=native&sig=x&supported_codecs=avc1"
     private val media = "https://video-weaver.example.hls.ttvnw.net/v1/playlist/native-720.m3u8"
 
-    private fun player(tw: FakeTwitch, events: MutableList<String>, spoofing: () -> Boolean = { true }): TwitchAdBlock {
-        val ab = TwitchAdBlock(tw.client, { ByteArray(188) }, spoofing) { e -> synchronized(events) { events += e.toString() } }
+    /**
+     * Die Techniken einzeln (wie die Desktop-Tests ohne die Einstellungen der App): die bisherigen Player-Typen, ohne
+     * Vorwärmen, eigene Geräte-IDs, frühes Melden und Warten auf eine Quelle, die zurückliegt.
+     */
+    private val classic = TwitchAdBlock.Config(
+        hqDwell = 8000, spoofSettle = 0, lagWait = 0, prewarm = false, earlySpoof = false, freshIdentity = false,
+        backupTypes = listOf("popout", "frontpage", "mobile_web", "site", "autoplay", "picture-by-picture"),
+    )
+
+    private fun player(
+        tw: FakeTwitch,
+        events: MutableList<String>,
+        spoofing: () -> Boolean = { true },
+        config: TwitchAdBlock.Config = classic,
+        proxy: () -> TwitchAdBlock.Proxy = { TwitchAdBlock.Proxy() },
+    ): TwitchAdBlock {
+        val ab = TwitchAdBlock(tw.client, { ByteArray(188) }, spoofing, proxy, config) { e -> synchronized(events) { events += e.toString() } }
         ab.handle(usher)
         return ab
     }
@@ -532,6 +588,401 @@ class TwitchAdSkipTest {
         tw.head++
         val p = refresh(ab)
         assertFalse("die Werbung wird weiter gefiltert", p.segs.any { it.ad })
+    }
+
+    // ---- Zeitstempel: laufen auf einer Zeitleiste ohne Sprung (ExoPlayer rechnet die Live-Kante danach)
+
+    private fun assertSmoothTime(p: TwitchAdBlock.Media, seen: HashMap<Long, Pair<Long, Double>>, what: String) {
+        for (s in p.segs) {
+            assertTrue("$what: Stück ${s.seq} ohne Zeitstempel", s.tags.any { it.startsWith("#EXT-X-PROGRAM-DATE-TIME:") })
+            seen[s.seq - 1]?.let { (pdt, dur) ->
+                val jump = s.pdt!! - (pdt + (dur * 1000).toLong())
+                assertTrue("$what: Zeitsprung von $jump ms vor Stück ${s.seq}", kotlin.math.abs(jump) <= 2)
+            }
+            seen[s.seq]?.let { assertEquals("$what: Stück ${s.seq} hat jetzt einen anderen Zeitstempel", it.first, s.pdt) }
+            seen[s.seq] = s.pdt!! to s.dur
+        }
+    }
+
+    @Test
+    fun laggingBridgeKeepsTheTimeWithoutAJump() {
+        val tw = FakeTwitch()
+        val ab = player(tw, ArrayList())
+        val seen = HashMap<Long, Pair<Long, Double>>()
+        assertSmoothTime(refresh(ab), seen, "vorher")
+        tw.ads += listOf("native") + hq + "picture-by-picture"
+        tw.lag["autoplay"] = 3 // 6 s hinter dem, was der Player hat: diese Sekunden kommen doppelt
+        tw.head++
+        val p = refresh(ab)
+        assertTrue(p.segs.last().uri.contains("/autoplay/"))
+        assertSmoothTime(p, seen, "Wechsel auf die Brücke")
+        repeat(3) {
+            tw.head++
+            assertSmoothTime(refresh(ab), seen, "auf der Brücke")
+        }
+        tw.ads.clear()
+        repeat(5) {
+            tw.head++
+            assertSmoothTime(refresh(ab), seen, "zurück zur eigenen Sitzung")
+        }
+        assertTrue(refresh(ab).segs.last().uri.contains("/native/"))
+    }
+
+    @Test
+    fun blackHoldKeepsTheTimeAndLiveContinuesWithoutAJump() {
+        val tw = FakeTwitch()
+        val ab = player(tw, ArrayList())
+        val seen = HashMap<Long, Pair<Long, Double>>()
+        assertSmoothTime(refresh(ab), seen, "vorher")
+        tw.ads += everyone
+        repeat(4) {
+            tw.head++
+            val p = refresh(ab)
+            assertTrue(hold(p) > 0)
+            assertSmoothTime(p, seen, "Ersatzbild")
+        }
+        tw.ads.clear()
+        repeat(4) {
+            tw.head++
+            assertSmoothTime(refresh(ab), seen, "nach der Werbung")
+        }
+        assertTrue(refresh(ab).segs.last().uri.contains("/native/"))
+    }
+
+    @Test
+    fun laggingBridgeWaitsOnceThenSwitches() {
+        val tw = FakeTwitch()
+        val events = ArrayList<String>()
+        val ab = player(tw, events, config = classic.copy(lagWait = 60))
+        val before = refresh(ab)
+        tw.ads += listOf("native") + hq + "picture-by-picture"
+        tw.lag["autoplay"] = 3
+        tw.head++
+        val w = refresh(ab)
+        assertEquals("erst einmal nichts Neues (der Player hat noch Vorlauf)", before.segs.map { it.uri }, w.segs.map { it.uri })
+        Thread.sleep(80)
+        val p = refresh(ab)
+        assertEquals(0, hold(p))
+        assertTrue(p.segs.last().uri.contains("/autoplay/"))
+    }
+
+    // ---- Playlist-Proxy (Notlösung): erst wenn keine eigene Sitzung werbefrei ist
+
+    private val px1 = "https://px1.example"
+    private val px2 = "https://px2.example"
+
+    private fun withLogin(clientId: String, block: () -> Unit) {
+        val before = de.abilas.gxtube.twitch.TwitchApi.auth
+        de.abilas.gxtube.twitch.TwitchApi.auth = { "geheim" to clientId }
+        try {
+            block()
+        } finally {
+            de.abilas.gxtube.twitch.TwitchApi.auth = before
+        }
+    }
+
+    @Test
+    fun proxyOnlyWhenTheBridgesFailAndWithoutLogin() = withLogin(TwitchAdBlock.WEB_CLIENT) {
+        val tw = FakeTwitch()
+        tw.proxies[px1] = "ok"
+        val events = ArrayList<String>()
+        val ab = player(tw, events, proxy = { TwitchAdBlock.Proxy("fallback", px1) })
+        refresh(ab)
+        tw.ads += listOf("native", "picture-by-picture")
+        tw.head++
+        refresh(ab)
+        assertTrue("eine Brücke ist werbefrei: der Proxy erfährt nichts", tw.proxyCalls.isEmpty())
+        tw.ads += everyone
+        tw.head += 3
+        val p = refresh(ab)
+        assertEquals("kein schwarzes Bild", 0, hold(p))
+        assertTrue(p.segs.map { it.uri }.toString(), p.segs.last().uri.contains("/proxy/"))
+        assertEquals(1, tw.proxyCalls.size)
+        val (url, headers) = tw.proxyCalls[0]
+        assertEquals("https://px1.example/live/streamer?allow_source=true&allow_audio_only=true&fast_bread=true", url)
+        assertTrue("keine Anmeldung, keine Geräte-ID: $headers", headers.keys.none { it.equals("Authorization", true) || it.contains("Device", true) || it.equals("Cookie", true) })
+        assertTrue(events.toString(), events.any { it.contains("BackupUsed(type=proxy)") })
+    }
+
+    @Test
+    fun proxyOffMeansBlackAndNoRequestToThirdParties() {
+        val tw = FakeTwitch()
+        tw.proxies[px1] = "ok"
+        val ab = player(tw, ArrayList(), proxy = { TwitchAdBlock.Proxy("off", px1) })
+        refresh(ab)
+        tw.ads += everyone
+        tw.head++
+        assertTrue(hold(refresh(ab)) > 0)
+        assertTrue(tw.proxyCalls.isEmpty())
+    }
+
+    @Test
+    fun proxyWithForeignAddressesIsNeverUsed() {
+        val tw = FakeTwitch()
+        tw.proxies[px1] = "evil"
+        tw.proxies[px2] = "ok"
+        val ab = player(tw, ArrayList(), proxy = { TwitchAdBlock.Proxy("fallback", "$px1 $px2") })
+        refresh(ab)
+        tw.ads += everyone
+        tw.head++
+        val p = refresh(ab)
+        assertTrue(p.segs.none { it.uri.contains("evil.example") })
+        assertTrue(p.segs.last().uri.contains("/proxy/"))
+        assertEquals(px2, ab.proxyGoodForTest())
+        assertFalse(TwitchAdBlock.trustedMaster("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://evil.example/a.m3u8\n"))
+        assertFalse("nur https", TwitchAdBlock.trustedMaster("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttp://x.hls.ttvnw.net/a.m3u8\n"))
+        assertFalse(TwitchAdBlock.trustedMaster("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://x.hls.ttvnw.net.evil.example/a.m3u8\n"))
+        assertTrue(TwitchAdBlock.trustedMaster("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://euc11.playlist.ttvnw.net/v1/playlist/a.m3u8\n"))
+        assertEquals(TwitchAdBlock.DEFAULT_PROXIES, TwitchAdBlock.parseProxyUrls("http://offen.example quatsch"))
+    }
+
+    @Test
+    fun theLastGoodProxyFirstTheOthersOnlyIfItFails() {
+        val tw = FakeTwitch()
+        tw.proxies[px1] = "fail"
+        tw.proxies[px2] = "ok"
+        val ab = player(tw, ArrayList(), proxy = { TwitchAdBlock.Proxy("fallback", "$px1, $px2") })
+        ab.proxyMaster("streamer")
+        assertEquals("beim ersten Mal alle gleichzeitig", setOf(px1, px2), tw.proxyCalls.map { c -> tw.proxies.keys.first { c.first.startsWith(it) } }.toSet())
+        tw.proxyCalls.clear()
+        tw.proxies[px1] = "ok"
+        ab.proxyMaster("streamer")
+        assertEquals("danach nur der gute", listOf(px2), tw.proxyCalls.map { c -> tw.proxies.keys.first { c.first.startsWith(it) } })
+        assertEquals(
+            "https://my.proxy/hls/a%20b.m3u8?x=1&allow_source=true&allow_audio_only=true&fast_bread=true",
+            TwitchAdBlock.proxyMasterUrl("https://my.proxy/hls/{channel}.m3u8?x=1", "a b"),
+        )
+    }
+
+    @Test
+    fun proxyWithAdsIsPausedAndTheAdHeldBlack() {
+        val tw = FakeTwitch()
+        tw.proxies[px1] = "ads"
+        val ab = player(tw, ArrayList(), proxy = { TwitchAdBlock.Proxy("fallback", px1) })
+        refresh(ab)
+        tw.ads += everyone
+        tw.head++
+        val p = refresh(ab)
+        assertTrue(hold(p) > 0)
+        assertTrue(p.segs.none { it.uri.contains("/proxyads/") })
+        assertTrue(ab.proxyPausedForTest(px1))
+    }
+
+    @Test
+    fun proxyAlwaysTakesTheMasterPlaylistFromTheProxy() {
+        val tw = FakeTwitch()
+        tw.proxies[px1] = "ok"
+        val ab = TwitchAdBlock(tw.client, { ByteArray(188) }, { true }, { TwitchAdBlock.Proxy("always", px1) }, classic)
+        val m = String(ab.handle(usher)!!)
+        assertTrue(m, m.contains("/v1/playlist/proxy-720.m3u8"))
+        assertEquals("Twitch selbst nicht gefragt", 0, tw.usherCalls)
+        val url = "https://video-weaver.example.hls.ttvnw.net/v1/playlist/proxy-720.m3u8"
+        assertTrue(TwitchAdBlock.parseMedia(String(ab.handle(url)!!), url).segs.last().uri.contains("/proxy/"))
+        // Proxy kaputt: wie immer von Twitch
+        val tw2 = FakeTwitch()
+        tw2.proxies[px1] = "fail"
+        val ab2 = TwitchAdBlock(tw2.client, { ByteArray(188) }, { true }, { TwitchAdBlock.Proxy("always", px1) }, classic)
+        assertTrue(String(ab2.handle(usher)!!).contains("native-720"))
+        assertEquals(1, tw2.usherCalls)
+    }
+
+    @Test
+    fun proxySettingTakesEffectRightAway() {
+        val tw = FakeTwitch()
+        tw.proxies[px1] = "ok"
+        var mode = "off"
+        val ab = player(tw, ArrayList(), proxy = { TwitchAdBlock.Proxy(mode, px1) })
+        refresh(ab)
+        tw.ads += everyone
+        tw.head++
+        assertTrue(hold(refresh(ab)) > 0)
+        mode = "fallback"
+        tw.head++
+        assertTrue(refresh(ab).segs.last().uri.contains("/proxy/"))
+    }
+
+    // ---- Token: andere Player-Typen, eigene Geräte-ID, gespeicherte Abfrage
+
+    @Test
+    fun storedQueryWhenTwitchRefusesTheQueryText() {
+        val tw = FakeTwitch()
+        tw.rejectTemplate = true
+        val ab = player(tw, ArrayList())
+        refresh(ab)
+        tw.ads += listOf("native") + hq
+        tw.head++
+        val p = refresh(ab)
+        assertEquals(0, hold(p))
+        assertTrue(isBridge(p))
+        assertTrue(tw.tokenCalls.any { it.second == "PlaybackAccessToken" })
+    }
+
+    @Test
+    fun appConfigTvSessionWithItsOwnClientIdAndOwnDeviceIds() {
+        val tw = FakeTwitch()
+        val ab = player(tw, ArrayList(), config = TwitchAdBlock.Config(prewarmDelay = 60_000))
+        refresh(ab)
+        tw.ads += listOf("native", "embed", "popout", "frontpage", "thunderdome", "mobile_web", "autoplay", "picture-by-picture")
+        tw.head++
+        refresh(ab)
+        repeat(3) {
+            Thread.sleep(20)
+            tw.head++
+            refresh(ab)
+        }
+        val tv = tw.tokenCalls.firstOrNull { it.first == "tv" }
+        assertTrue(tw.tokenRequests.toString(), tv != null)
+        assertEquals(TwitchAdBlock.TV_CLIENT, tv!!.third["Client-ID"])
+        val devices = tw.tokenCalls.map { it.third["X-Device-Id"]!! }
+        assertTrue("nie die gemeinsame Geräte-ID", devices.none { it == TwitchAdBlock.sharedDeviceId })
+        assertEquals("jede Sitzung ihre eigene", devices.size, devices.toSet().size)
+        assertTrue("wie ein Browser", tw.tokenCalls.all { it.third["User-Agent"]?.startsWith("Mozilla/") == true })
+    }
+
+    @Test
+    fun aBackupWithAdsGetsANewDeviceIdNextTime() {
+        val tw = FakeTwitch()
+        val ab = player(tw, ArrayList(), config = classic.copy(freshIdentity = true, lqAdCooldown = 0))
+        refresh(ab)
+        tw.ads += everyone
+        tw.head++
+        refresh(ab)
+        tw.head++
+        refresh(ab)
+        val auto = tw.tokenCalls.filter { it.first == "autoplay" }.map { it.third["X-Device-Id"] }
+        assertTrue(auto.toString(), auto.size >= 2 && auto[0] != auto[1])
+    }
+
+    @Test
+    fun prewarmOpensTheBridgesBeforeTheFirstAd() {
+        val tw = FakeTwitch()
+        val ab = player(tw, ArrayList(), config = TwitchAdBlock.Config(prewarmDelay = 5))
+        refresh(ab)
+        val deadline = System.currentTimeMillis() + 3000
+        val want = listOf("autoplay/android", "picture-by-picture/ios", "embed/web")
+        while (System.currentTimeMillis() < deadline && !synchronized(tw.tokenRequests) { tw.tokenRequests.containsAll(want) }) Thread.sleep(10)
+        assertTrue(tw.tokenRequests.toString(), tw.tokenRequests.containsAll(want))
+        Thread.sleep(50)
+        val before = tw.tokenRequests.size
+        tw.ads += "native"
+        tw.head++
+        val p = refresh(ab)
+        assertTrue(isBridge(p))
+        assertTrue("kein neues Token für die Brücken", tw.tokenRequests.drop(before).none { it.startsWith("autoplay") || it.startsWith("picture-by-picture") })
+    }
+
+    // ---- Ad-Spoofing: noch einmal schauen, angekündigte Werbung, Reihenfolge, Zusammenfassung
+
+    @Test
+    fun adSpoofingLooksOnceMoreWhenTwitchTakesAMoment() {
+        val tw = FakeTwitch()
+        tw.clearAfterSpoofMs = 15
+        val events = ArrayList<String>()
+        val ab = player(tw, events, config = classic.copy(spoofSettle = 60))
+        refresh(ab)
+        tw.ads += "native"
+        tw.head++
+        val p = refresh(ab)
+        assertTrue("keine Ersatz-Sitzung: ${tw.tokenRequests}", tw.tokenRequests.isEmpty())
+        assertTrue(p.segs.last().uri.contains("/native/"))
+        assertTrue(events.toString(), events.any { it.contains("Summary") && it.contains("spoofed=true") })
+    }
+
+    @Test
+    fun announcedAdIsReportedRightAway() {
+        for (early in listOf(true, false)) {
+            val tw = FakeTwitch()
+            val ab = player(tw, ArrayList(), config = classic.copy(earlySpoof = early))
+            refresh(ab)
+            tw.tagsOnly += "native"
+            tw.adStart = T0 + (tw.head + 3) * 2000L // beginnt erst hinter dem Live-Ende
+            tw.head++
+            refresh(ab)
+            Thread.sleep(100)
+            assertEquals("früh melden: $early", if (early) 1 else 0, tw.spoofCalls)
+        }
+    }
+
+    @Test
+    fun adSpoofingOrderAnonymousFirstWithTvLoginViewerFirstWithWebLogin() {
+        for ((client, firstAuth) in listOf(TwitchAdBlock.TV_CLIENT to false, TwitchAdBlock.WEB_CLIENT to true)) {
+            withLogin(client) {
+                val tw = FakeTwitch()
+                tw.spoofFails = true
+                val ab = player(tw, ArrayList())
+                refresh(ab)
+                tw.ads += "native"
+                tw.head++
+                refresh(ab)
+                assertEquals("beide Wege versucht", 2, tw.spoofCalls)
+                assertEquals(client, firstAuth, tw.spoofHeaders[0].containsKey("Authorization"))
+            }
+        }
+    }
+
+    @Test
+    fun summaryAtTheEndOfEveryAdBreak() {
+        val tw = FakeTwitch()
+        val events = ArrayList<String>()
+        val ab = player(tw, events)
+        refresh(ab)
+        tw.ads += listOf("native") + hq
+        tw.head++
+        refresh(ab)
+        tw.ads.clear()
+        repeat(4) {
+            tw.head++
+            refresh(ab)
+        }
+        val sum = events.firstOrNull { it.startsWith("Summary") }
+        assertTrue(events.toString(), sum != null && (sum.contains("autoplay=") || sum.contains("picture-by-picture=")) && sum.contains("hold=0"))
+    }
+
+    // ---- dieselben Fälle mit den Einstellungen der App (Config())
+
+    private val prodAll = listOf("native", "embed", "popout", "tv", "frontpage", "thunderdome", "mobile_web", "site", "autoplay", "picture-by-picture")
+
+    @Test
+    fun appConfigEverythingWithAdsIsHeldBlack() {
+        val tw = FakeTwitch()
+        val ab = player(tw, ArrayList(), config = TwitchAdBlock.Config(prewarmDelay = 60_000))
+        refresh(ab)
+        tw.ads += prodAll
+        tw.head++
+        val p = refresh(ab)
+        assertTrue(hold(p) > 0)
+        assertTrue(p.segs.none { it.ad && !it.uri.startsWith(TwitchAdBlock.HOLD_URL) })
+    }
+
+    @Test
+    fun appConfigAdSpoofingNoBackup() {
+        val tw = FakeTwitch()
+        tw.spoofClearsNativeAds = true
+        val ab = player(tw, ArrayList(), config = TwitchAdBlock.Config(prewarmDelay = 60_000))
+        refresh(ab)
+        tw.ads += "native"
+        tw.head++
+        val p = refresh(ab)
+        assertTrue(p.segs.last().uri.contains("/native/"))
+        assertFalse(p.segs.any { it.ad })
+    }
+
+    @Test
+    fun appConfigBridgeRightAwayFullQualitySoonAfter() {
+        val tw = FakeTwitch()
+        val ab = player(tw, ArrayList(), config = TwitchAdBlock.Config(prewarmDelay = 60_000, hqDwell = 30, proof = 0))
+        refresh(ab)
+        tw.ads += prodAll.filter { it != "popout" && it != "autoplay" }
+        tw.head++
+        assertTrue("erst die Brücke", refresh(ab).segs.last().uri.contains("/autoplay/"))
+        var p = refresh(ab)
+        repeat(6) {
+            Thread.sleep(20)
+            tw.head++
+            p = refresh(ab)
+        }
+        assertTrue("dann volle Qualität: ${p.segs.last().uri}", p.segs.last().uri.contains("/popout/"))
+        assertEquals(2000L, TwitchAdBlock.Config().hqDwell)
     }
 
     private companion object {
