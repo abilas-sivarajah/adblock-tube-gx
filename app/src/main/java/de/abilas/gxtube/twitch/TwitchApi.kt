@@ -594,8 +594,8 @@ object TwitchApi {
     }
 
     /** Wiedergabe-Adresse. Angemeldet zuerst mit Konto (Abo-Streams, Abonnenten ohne Werbung), sonst anonym. */
-    suspend fun playback(id: String): TwitchPlayback {
-        clipSlug(id)?.let { return clipPlayback(it) }
+    suspend fun playback(id: String, maxHeight: Int = 1080): TwitchPlayback {
+        clipSlug(id)?.let { return clipPlayback(it, maxHeight) }
         val (login, vod) = target(id) ?: throw TwitchException("Ungültiger Twitch-Stream")
         val v = vars("isLive" to (vod == null), "login" to (login ?: ""), "isVod" to (vod != null), "vodID" to (vod ?: ""), "playerType" to "site", "platform" to "web")
         var last: Exception? = null

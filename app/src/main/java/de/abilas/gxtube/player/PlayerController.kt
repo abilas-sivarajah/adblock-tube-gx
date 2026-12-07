@@ -397,7 +397,8 @@ object PlayerController {
             TwitchPlayer.reset()
             TwitchAccount.ensureFresh()
             val infoJob = scope.async { runCatching { TwitchApi.watchInfo(video.id) } }
-            val play = runCatching { TwitchApi.playback(video.id) }
+            // Clips: eine MP4-Datei – gleich in der eingestellten Qualität (mobile Daten!)
+            val play = runCatching { TwitchApi.playback(video.id, maxHeight = preferredHeight(false)) }
             val info = infoJob.await()
             // Offline: lieber das sagen als einen HTTP-Fehler
             (info.exceptionOrNull() as? TwitchException)?.takeIf { it.code == "offline" }?.let { throw it }
@@ -420,6 +421,7 @@ object PlayerController {
             } ?: video.copy(isLive = p.isLive)
             // Clips sind einfache MP4-Dateien (ohne Werbung, ohne Werbeblocker)
             val source = if (p.clip) TwitchPlayer.clipSource(p.url, mediaItem(enriched)) else TwitchPlayer.source(p.url, mediaItem(enriched))
+            if (!p.clip) setTwitchQuality(0) // automatisch, höchstens wie eingestellt
             val resume = if (p.isLive) 0L else startMs ?: resumePosition(enriched.id, enriched.durationSec * 1000)
             if (p.isLive) player.setMediaSource(source, true) else player.setMediaSource(source, resume)
             player.setPlaybackSpeed(if (p.isLive) 1f else _speed.value)
@@ -458,10 +460,14 @@ object PlayerController {
         }
     }
 
-    /** Twitch: Höhe festlegen (0 = automatisch) – ExoPlayer wählt aus den HLS-Varianten. */
+    /**
+     * Twitch: Höhe festlegen (0 = automatisch) – ExoPlayer wählt aus den HLS-Varianten. Automatisch heißt: nach
+     * Leitung, aber höchstens die eingestellte Qualität (WLAN bzw. mobile Daten) – früher ohne Obergrenze.
+     */
     private fun setTwitchQuality(height: Int) {
-        val b = player.trackSelectionParameters.buildUpon()
-        if (height <= 0) b.clearVideoSizeConstraints() else b.setMaxVideoSize(Int.MAX_VALUE, height).setMinVideoSize(0, height)
+        val b = player.trackSelectionParameters.buildUpon().clearVideoSizeConstraints()
+        if (height > 0) b.setMaxVideoSize(Int.MAX_VALUE, height).setMinVideoSize(0, height)
+        else b.setMaxVideoSize(Int.MAX_VALUE, preferredHeight(false))
         player.trackSelectionParameters = b.build()
         _now.update { it?.copy(height = height) }
     }
