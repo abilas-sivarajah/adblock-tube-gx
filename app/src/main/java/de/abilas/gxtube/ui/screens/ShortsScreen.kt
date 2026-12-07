@@ -97,6 +97,9 @@ fun ShortsScreen() {
     LaunchedEffect(pager.settledPage, list) {
         val video = list.getOrNull(pager.settledPage) ?: return@LaunchedEffect
         PlayerController.playShort(video)
+        // Die nächsten zwei schon vorbereiten – beim Wischen starten sie dann sofort
+        list.getOrNull(pager.settledPage + 1)?.let { PlayerController.prefetch(it) }
+        list.getOrNull(pager.settledPage + 2)?.let { PlayerController.prefetch(it) }
         if (pager.settledPage >= list.size - 4) runCatching { ShortsFeed.loadMore() }
     }
     DisposableEffect(Unit) {

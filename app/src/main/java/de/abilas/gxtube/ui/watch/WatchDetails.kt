@@ -92,6 +92,8 @@ import de.abilas.gxtube.ui.theme.Yt
 import de.abilas.gxtube.ui.toAnnotated
 import de.abilas.gxtube.util.Fmt
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** Alles unter dem Video: Titel, Kanal, Aktionen, Kommentare, ähnliche Videos. */
@@ -463,7 +465,16 @@ class CommentsState(private val url: String, private val scope: CoroutineScope) 
     val replies = mutableStateMapOf<String, List<Comment>>()
     val loadingReplies = mutableStateMapOf<String, Boolean>()
 
+    /** Schon angefragt? Kommentare kommen erst, wenn man sie sieht oder öffnet (spart Daten, das Video startet schneller). */
+    var started by mutableStateOf(false)
+        private set
+
+    fun ensureStarted() {
+        if (!started) start()
+    }
+
     fun start() {
+        started = true
         list.start {
             val r = YouTubeRepo.comments(url)
             count = r.count
@@ -487,14 +498,21 @@ class CommentsState(private val url: String, private val scope: CoroutineScope) 
     }
 }
 
+/** Kommentare eines Videos – geladen wird erst mit [CommentsState.ensureStarted]. */
 @Composable
 fun rememberCommentsState(url: String): CommentsState {
     val scope = rememberCoroutineScope()
-    return remember(url) { CommentsState(url, scope).also { it.start() } }
+    return remember(url) { CommentsState(url, scope) }
 }
 
 @Composable
 private fun CommentsTeaser(state: CommentsState, onOpen: () -> Unit) {
+    // Erst laden, wenn die Vorschau zu sehen ist – und das Video schon läuft (es geht vor)
+    LaunchedEffect(state) {
+        PlayerController.now.first { it == null || !it.loading }
+        delay(600)
+        state.ensureStarted()
+    }
     val first = state.list.items.firstOrNull()
     Column(
         Modifier
@@ -525,7 +543,7 @@ private fun CommentsTeaser(state: CommentsState, onOpen: () -> Unit) {
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            state.list.loading -> Text("Kommentare werden geladen …", fontSize = 13.sp, color = Yt.colors.textSecondary)
+            state.list.loading || !state.started -> Text("Kommentare werden geladen …", fontSize = 13.sp, color = Yt.colors.textSecondary)
             state.list.error != null -> Text("Kommentare konnten nicht geladen werden.", fontSize = 13.sp, color = Yt.colors.textSecondary)
             else -> Text("Noch keine Kommentare.", fontSize = 13.sp, color = Yt.colors.textSecondary)
         }
@@ -536,6 +554,8 @@ private fun CommentsTeaser(state: CommentsState, onOpen: () -> Unit) {
 fun CommentsSheet(videoUrl: String, state: CommentsState? = null, onDismiss: () -> Unit) {
     val own = if (state == null) rememberCommentsState(videoUrl) else null
     val s = state ?: own!!
+    // Geöffnet: sofort laden (falls die Vorschau es noch nicht getan hat)
+    LaunchedEffect(s) { s.ensureStarted() }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val listState = rememberLazyListState()
     LoadMoreEffect(listState, enabled = s.list.hasMore) { s.list.loadMore() }

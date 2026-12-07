@@ -7,6 +7,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.getSystemService
 import androidx.media3.common.AudioAttributes
@@ -49,8 +50,11 @@ import de.abilas.gxtube.twitch.TwitchPlayer
 import de.abilas.gxtube.twitch.TwitchWatchInfo
 import kotlinx.coroutines.async
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -115,6 +119,11 @@ data class ActionMessage(val text: String, val action: String, val run: () -> Un
  */
 object PlayerController {
     private const val TAG = "PlayerController"
+    /** Vorab geladene Stream-Infos gelten so lange (die Adressen darin laufen erst nach Stunden ab). */
+    private const val PREFETCH_TTL_MS = 10 * 60_000L
+    private const val PREFETCH_MAX = 3
+    /** So lange vor dem Ende eines Videos wird das nächste vorbereitet. */
+    private const val PREFETCH_BEFORE_END_MS = 25_000L
 
     private lateinit var app: Application
     private val scope = MainScope()
@@ -177,6 +186,10 @@ object PlayerController {
     private var qualityJob: Job? = null
     /** App im Hintergrund (ohne Bild-im-Bild)? */
     private var appInBackground = false
+
+    /** Vorab geladene Stream-Infos (nächste Shorts, nächstes Video): Adresse → Abruf und Zeitpunkt. */
+    private class Prefetch(val job: Deferred<StreamInfo>, val at: Long)
+    private val prefetched = LinkedHashMap<String, Prefetch>()
 
     val player: ExoPlayer by lazy { createPlayer() }
 
@@ -366,7 +379,7 @@ object PlayerController {
             val settings0 = Library.settings
             val sponsorJob = if (!shorts && settings0.sponsorBlock) async { SponsorBlock.info(video.id, settings0.sponsorCategories) } else null
             try {
-                val info = YouTubeRepo.stream(video.url)
+                val info = streamInfo(video.url)
                 val enriched = enrich(video, info)
                 val related = YouTubeRepo.relatedOf(info)
                 val live = info.streamType == StreamType.LIVE_STREAM || info.streamType == StreamType.AUDIO_LIVE_STREAM
@@ -439,6 +452,51 @@ object PlayerController {
                 Log.e(TAG, "Video konnte nicht geladen werden", t)
                 _now.update { n -> n?.copy(loading = false, error = YouTubeRepo.errorText(t)) }
             }
+        }
+    }
+
+    // ------------------------------------------------------------ Vorab laden
+
+    /**
+     * Stream-Infos von [video] schon jetzt holen (nächster Short, nächstes Video kurz vor dem Ende) – das Auslesen
+     * bei YouTube ist der langsamste Teil beim Start. Gilt [PREFETCH_TTL_MS] lang, höchstens [PREFETCH_MAX] auf einmal.
+     */
+    fun prefetch(video: VideoItem) {
+        if (video.isTwitch || video.isLive || _remote.value) return
+        val now = SystemClock.elapsedRealtime()
+        prefetched.values.removeAll { now - it.at > PREFETCH_TTL_MS || (it.job.isCompleted && it.job.isFailed()) }
+        if (prefetched.containsKey(video.url) || _now.value?.video?.url == video.url) return
+        prefetched[video.url] = Prefetch(scope.async { YouTubeRepo.stream(video.url) }, now)
+        while (prefetched.size > PREFETCH_MAX) {
+            val oldest = prefetched.keys.first()
+            prefetched.remove(oldest)?.job?.cancel()
+        }
+    }
+
+    private fun Deferred<*>.isFailed() = runCatching { getCompletionExceptionOrNull() != null }.getOrDefault(true)
+
+    /** Stream-Infos: vorab geladene, wenn es sie (noch) gibt – sonst jetzt abrufen. */
+    private suspend fun streamInfo(url: String): StreamInfo {
+        val p = prefetched.remove(url)
+        if (p != null && SystemClock.elapsedRealtime() - p.at <= PREFETCH_TTL_MS) {
+            try {
+                return p.job.await()
+            } catch (e: CancellationException) {
+                currentCoroutineContext().ensureActive()
+            } catch (t: Throwable) {
+                Log.w(TAG, "Vorab geladene Stream-Infos unbrauchbar, lade neu", t)
+            }
+        }
+        return YouTubeRepo.stream(url)
+    }
+
+    /** Video, das nach diesem automatisch kommt (Warteschlange, sonst Autoplay) – oder null. */
+    private fun upcoming(): VideoItem? {
+        val n = _now.value ?: return null
+        return when {
+            hasNext -> n.queue[n.queueIndex + 1]
+            Library.settings.autoplay -> nextRelated()
+            else -> null
         }
     }
 
@@ -894,6 +952,11 @@ object PlayerController {
                 val n = _now.value ?: continue
                 if (n.segments.isNotEmpty() && player.isPlaying) applySponsor(n.segments)
                 if (++ticks % 10 == 0 && player.isPlaying) saveProgress()
+                // Kurz vor dem Ende: das nächste Video schon vorbereiten (startet dann ohne Wartezeit)
+                if (ticks % 4 == 0 && _mode.value == PlayerMode.WATCH && !n.isLive && !n.video.isTwitch && player.isPlaying) {
+                    val left = player.duration - player.currentPosition
+                    if (player.duration > 0 && left in 1..PREFETCH_BEFORE_END_MS) upcoming()?.let { prefetch(it) }
+                }
             }
         }
     }
@@ -1100,7 +1163,7 @@ object PlayerController {
         }
         castDetailsJob = scope.launch {
             try {
-                val info = YouTubeRepo.stream(video.url)
+                val info = streamInfo(video.url)
                 val enriched = enrich(video, info)
                 val related = YouTubeRepo.relatedOf(info)
                 val live = info.streamType == StreamType.LIVE_STREAM || info.streamType == StreamType.AUDIO_LIVE_STREAM
