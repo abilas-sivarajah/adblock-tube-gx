@@ -464,79 +464,83 @@ fun PlayerControls(
                         .padding(start = 12.dp, end = 4.dp, bottom = if (fullscreen) 28.dp else 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (now.isLive) {
-                        // "● LIVE": roter Punkt am Live-Rand; zurückgespult grau – Antippen holt auf
-                        val behind = ps.behindLive.takeIf { it > BEHIND_LIVE_MS }
-                        Row(
-                            Modifier
-                                .clip(RoundedCornerShape(4.dp))
-                                .clickable(enabled = behind != null, onClickLabel = "Zurück zu Live") {
-                                    PlayerController.goLive()
-                                    interaction++
-                                }
-                                .padding(horizontal = 4.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(
+                    // Zeit + Kapitel bekommen den ganzen freien Platz, der Vollbild-Knopf bleibt ganz rechts.
+                    // (Früher hatten Kapitelname und ein Spacer beide weight(1f) – der Platz wurde halbiert
+                    // und der Knopf stand bei Videos mit Kapiteln mitten im Bild.)
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        if (now.isLive) {
+                            // "● LIVE": roter Punkt am Live-Rand; zurückgespult grau – Antippen holt auf
+                            val behind = ps.behindLive.takeIf { it > BEHIND_LIVE_MS }
+                            Row(
                                 Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(if (behind == null) Color(0xFFFF0033) else Color(0xFF9E9E9E)),
-                            )
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable(enabled = behind != null, onClickLabel = "Zurück zu Live") {
+                                        PlayerController.goLive()
+                                        interaction++
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(if (behind == null) Color(0xFFFF0033) else Color(0xFF9E9E9E)),
+                                )
+                                Text(
+                                    " LIVE",
+                                    color = if (behind == null) Color.White else Color.White.copy(alpha = 0.75f),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            if (behind != null) {
+                                Text(
+                                    "  −" + Fmt.durationMs(behind),
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        } else if (ps.duration > 0) {
                             Text(
-                                " LIVE",
-                                color = if (behind == null) Color.White else Color.White.copy(alpha = 0.75f),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                        if (behind != null) {
-                            Text(
-                                "  −" + Fmt.durationMs(behind),
-                                color = Color.White.copy(alpha = 0.85f),
+                                Fmt.durationMs(scrub ?: ps.position),
+                                color = Color.White,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
                             )
-                        }
-                    } else if (ps.duration > 0) {
-                        Text(
-                            Fmt.durationMs(scrub ?: ps.position),
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        Text(
-                            " / " + Fmt.durationMs(ps.duration),
-                            color = Color.White.copy(alpha = 0.7f),
-                            fontSize = 12.sp,
-                        )
-                        val chapter = chapterAt(chapters, scrub ?: ps.position)
-                        if (chapter != null) {
-                            // Kapitelname antippen: alle Kapitel (wie in der YouTube-App)
-                            Row(
-                                Modifier
-                                    .weight(1f, fill = false)
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .clickable(onClickLabel = "Kapitel") {
-                                        if (onChapters != null) onChapters() else showChapterList = true
-                                        interaction++
-                                    }
-                                    .padding(vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    "  ·  ${chapter.title}",
-                                    color = Color.White,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                )
-                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                            Text(
+                                " / " + Fmt.durationMs(ps.duration),
+                                color = Color.White.copy(alpha = 0.7f),
+                                fontSize = 12.sp,
+                            )
+                            val chapter = chapterAt(chapters, scrub ?: ps.position)
+                            if (chapter != null) {
+                                // Kapitelname antippen: alle Kapitel (wie in der YouTube-App)
+                                Row(
+                                    Modifier
+                                        .weight(1f, fill = false)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .clickable(onClickLabel = "Kapitel") {
+                                            if (onChapters != null) onChapters() else showChapterList = true
+                                            interaction++
+                                        }
+                                        .padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        "  ·  ${chapter.title}",
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                }
                             }
                         }
                     }
-                    Spacer(Modifier.weight(1f))
                     val pcFullscreen = remoteState?.fullscreen
                     if (remote && !fullscreen && pcFullscreen != null) {
                         // Beim Streamen schaltet der Knopf das Vollbild am PC um
