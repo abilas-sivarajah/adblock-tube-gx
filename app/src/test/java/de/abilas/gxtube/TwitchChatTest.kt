@@ -135,6 +135,27 @@ class TwitchClipsReplayTest {
         assertEquals(604, b.offset)
         assertTrue(b.message.action)
         assertEquals("tanzt", b.message.text)
+        assertEquals("ohne Steuerzeichen in den angezeigten Stücken", listOf(ChatPart.Text("tanzt")), b.message.parts)
+    }
+
+    @Test
+    fun replayMeWithEmotesAndWithoutClosingMark() {
+        val page = de.abilas.gxtube.twitch.TwitchChatReplay.parse(
+            obj(
+                """{"edges":[
+                  {"cursor":"c1","node":{"id":"a","contentOffsetSeconds":10,"commenter":{"login":"max"},"message":{"fragments":[{"text":"\u0001ACTION winkt ","emote":null},{"text":"Kappa","emote":{"emoteID":"25"}},{"text":"\u0001","emote":null}],"userBadges":[],"userColor":null}}},
+                  {"cursor":"c2","node":{"id":"b","contentOffsetSeconds":11,"commenter":{"login":"max"},"message":{"fragments":[{"text":"\u0001ACTION ohne Ende","emote":null}],"userBadges":[],"userColor":null}}}
+                ],"pageInfo":{"hasNextPage":false}}""",
+            ),
+            emptyMap(),
+        )
+        val (a, b) = page.messages
+        assertTrue(a.message.action)
+        assertEquals("winkt Kappa", a.message.text)
+        assertEquals(listOf(ChatPart.Text("winkt "), ChatPart.Emote("Kappa", "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0")), a.message.parts)
+        assertTrue(b.message.action)
+        assertEquals("ohne Ende", b.message.text)
+        assertTrue(b.message.parts.none { it is ChatPart.Text && it.text.contains('\u0001') })
     }
 
     /** Echte Abfragen an gql.twitch.tv (nur mit GXTUBE_ONLINE_TESTS=1). */
