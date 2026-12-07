@@ -141,7 +141,8 @@ fun PlayerControls(
                         interaction++
                     },
                     onDoubleTap = { off ->
-                        if (now.isLive) return@detectTapGestures
+                        // Live nur mit Zeitfenster (YouTube); den Zustand erst jetzt lesen, er kommt nach dem Laden
+                        if (PlayerController.player.isCurrentMediaItemLive && !ps.liveDvr) return@detectTapGestures
                         val forward = off.x > size.width / 2
                         PlayerController.seekBy(if (forward) 10_000 else -10_000)
                         val prev = seekFeedback
@@ -276,12 +277,39 @@ fun PlayerControls(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (now.isLive) {
-                        Text(
-                            "● LIVE",
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
+                        // "● LIVE": roter Punkt am Live-Rand; zurückgespult grau – Antippen holt auf
+                        val behind = ps.behindLive.takeIf { it > BEHIND_LIVE_MS }
+                        Row(
+                            Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable(enabled = behind != null, onClickLabel = "Zurück zu Live") {
+                                    PlayerController.goLive()
+                                    interaction++
+                                }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (behind == null) Color(0xFFFF0033) else Color(0xFF9E9E9E)),
+                            )
+                            Text(
+                                " LIVE",
+                                color = if (behind == null) Color.White else Color.White.copy(alpha = 0.75f),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        if (behind != null) {
+                            Text(
+                                "  −" + Fmt.durationMs(behind),
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                     } else if (ps.duration > 0) {
                         Text(
                             Fmt.durationMs(scrub ?: ps.position),
@@ -364,12 +392,15 @@ fun PlayerControls(
 
         // Vorschau beim Spulen: Bild, Kapitel, Zeit
         val scrubbing = scrub
-        if (scrubbing != null && !now.isLive && ps.duration > 0) {
+        val liveDvr = now.isLive && ps.liveDvr
+        if (scrubbing != null && (!now.isLive || liveDvr) && ps.duration > 0) {
+            val behind = ps.duration - scrubbing
             SeekPreview(
-                frames = frames,
-                chapters = chapters,
+                frames = if (liveDvr) null else frames,
+                chapters = if (liveDvr) emptyList() else chapters,
                 positionMs = scrubbing,
                 durationMs = ps.duration,
+                label = if (!liveDvr) null else if (behind <= BEHIND_LIVE_MS) "Live" else "−" + Fmt.durationMs(behind),
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(start = 12.dp, end = 12.dp, bottom = if (fullscreen) 48.dp else 36.dp),
@@ -377,14 +408,14 @@ fun PlayerControls(
         }
 
         // Fortschrittsbalken
-        if (!now.isLive && ps.duration > 0) {
+        if ((!now.isLive || liveDvr) && ps.duration > 0) {
             SeekBar(
                 position = ps.position,
                 duration = ps.duration,
                 buffered = ps.buffered,
-                segments = now.segments,
-                chapters = chapters,
-                highlightMs = now.sponsor?.highlightMs,
+                segments = if (liveDvr) emptyList() else now.segments,
+                chapters = if (liveDvr) emptyList() else chapters,
+                highlightMs = if (liveDvr) null else now.sponsor?.highlightMs,
                 showThumb = visible,
                 onScrub = {
                     scrub = it
@@ -511,11 +542,12 @@ fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
                     Icons.Outlined.HighQuality,
                     "Qualität",
                     detail = when {
-                        now.isLive && !now.video.isTwitch -> "Automatisch"
+                        // YouTube-Live: Stufen kommen erst, wenn der Stream läuft
+                        now.options.isEmpty() && !now.video.isTwitch -> "Automatisch"
                         now.autoQuality && !now.video.isTwitch && now.options.size > 1 -> "Automatisch ($current)"
                         else -> current
                     },
-                ) { if (!now.isLive || now.video.isTwitch) page = "quality" }
+                ) { if (now.options.isNotEmpty() || now.video.isTwitch) page = "quality" }
                 if (now.captions.isNotEmpty()) {
                     SheetRow(Icons.Outlined.ClosedCaptionOff, "Untertitel", detail = now.caption?.label ?: "Aus") { page = "captions" }
                 }

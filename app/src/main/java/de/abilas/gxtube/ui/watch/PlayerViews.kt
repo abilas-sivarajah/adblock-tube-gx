@@ -139,7 +139,16 @@ class PlayerUiState {
     var duration by mutableLongStateOf(0L)
     var buffered by mutableLongStateOf(0L)
     var playWhenReady by mutableStateOf(false)
+    /** Live mit Zeitfenster zum Zurückspulen (YouTube: bis zu einer Stunde) – [duration] ist dann das Fenster. */
+    var liveDvr by mutableStateOf(false)
+
+    /** Live: wie weit hinter dem Live-Rand (ms). */
+    val behindLive: Long
+        get() = if (liveDvr) (duration - position).coerceAtLeast(0) else 0L
 }
+
+/** Ab so viel Rückstand gilt ein Live-Stream als zurückgespult (ExoPlayer spielt sonst ~10 s hinter dem Rand). */
+const val BEHIND_LIVE_MS = 25_000L
 
 /**
  * Wiedergabezustand für die Oberfläche (Position wird 5× pro Sekunde aktualisiert).
@@ -197,6 +206,9 @@ private fun rememberLocalState(): PlayerUiState {
             ui.position = player.currentPosition
             ui.duration = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
             ui.buffered = player.bufferedPosition
+            // Zurückspulen im Live-Stream: nur bei YouTube (Twitch hat nur Sekunden im Fenster)
+            ui.liveDvr = player.isCurrentMediaItemLive && player.isCurrentMediaItemSeekable && ui.duration >= 60_000 &&
+                PlayerController.now.value?.video?.isTwitch != true
             delay(200)
         }
     }

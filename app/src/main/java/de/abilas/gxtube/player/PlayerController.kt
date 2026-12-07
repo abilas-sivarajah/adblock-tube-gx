@@ -244,6 +244,7 @@ object PlayerController {
                 // Gewählte Untertitel und Tonspur genau festlegen, sobald die Spuren der Quelle bekannt sind
                 val n = _now.value ?: return
                 if (n.video.isTwitch || _remote.value || tracks.isEmpty) return
+                if (n.isLive) updateLiveOptions(tracks)
                 val overrides = player.trackSelectionParameters.overrides.keys
                 captionChoice?.let { c -> if (overrides.none { it.type == C.TRACK_TYPE_TEXT }) applyCaptionSelection(c) }
                 if (audioChoice != null && overrides.none { it.type == C.TRACK_TYPE_AUDIO }) applyAudioSelection()
@@ -674,6 +675,33 @@ object PlayerController {
                 _messages.tryEmit(error)
             }
         }
+    }
+
+    /**
+     * YouTube-Live: Die Qualitätsstufen stehen erst fest, wenn ExoPlayer die Master-Playlist gelesen hat – dann
+     * wie bei Videos zur Auswahl anbieten (Wechsel ohne Neuladen über [QualityTarget]).
+     */
+    private fun updateLiveOptions(tracks: Tracks) {
+        val n = _now.value ?: return
+        val formats = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+            .flatMap { g -> (0 until g.length).filter { g.isTrackSupported(it) }.map { g.getTrackFormat(it) } }
+            .filter { it.height > 0 }
+        val byHeight = formats.groupBy { it.height }
+        if (byHeight.size < 2) return
+        val options = byHeight.map { (h, list) ->
+            StreamResolver.VideoOption(h, if (list.any { it.frameRate >= 49f }) "${h}p60" else "${h}p")
+        }.sortedByDescending { it.height }
+        sourceLadder = options.map { it.height }
+        if (options != n.options) {
+            _now.update { it?.copy(options = options, height = if (it.autoQuality) it.height else QualityTarget.closest(sourceLadder, it.height)) }
+        }
+    }
+
+    /** Live: zum Live-Rand springen und weiterspielen ("Zurück zu Live"). */
+    fun goLive() {
+        if (_remote.value) return
+        player.seekToDefaultPosition()
+        player.play()
     }
 
     // ------------------------------------------------------------ Tonspur

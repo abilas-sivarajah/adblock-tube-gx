@@ -80,6 +80,8 @@ fun SeekPreview(
     positionMs: Long,
     durationMs: Long,
     modifier: Modifier = Modifier,
+    /** Statt der Zeit (Live: Abstand zum Live-Rand) */
+    label: String? = null,
 ) {
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val density = LocalDensity.current
@@ -109,7 +111,7 @@ fun SeekPreview(
                 )
             }
             Text(
-                Fmt.durationMs(positionMs),
+                label ?: Fmt.durationMs(positionMs),
                 color = Color.White,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
