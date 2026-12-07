@@ -168,4 +168,25 @@ class OnlineSmokeTest {
             if (page == null) "kein Sortiermenü" else "${page.items.size} geladen, erste: ${page.items.take(5).joinToString { it.date }}, weitere: ${page.loadMore != null}"
         }
     }
+
+    @Test
+    fun twitchStreamExtras() = runBlocking {
+        val home = runBlocking { de.abilas.gxtube.twitch.TwitchApi.home("de") }
+        report("Twitch-Tags") { home.streams.take(4).joinToString(" | ") { "${it.channelName}: ${it.tags}" } }
+        report("Twitch-Zeitpläne") {
+            listOf("gronkh", "handofblood", "trymacs", "papaplatte", "stegi", "shroud", "pokimane", "tarik", "lirik", "summit1g")
+                .joinToString { l -> l + "=" + runCatching { runBlocking { de.abilas.gxtube.twitch.TwitchApi.about(l) }.schedule.size }.getOrElse { "?" } }
+        }
+        val login = home.streams.firstOrNull()?.twitchLogin ?: "zdf"
+        report("Twitch-Über $login") {
+            val a = runBlocking { de.abilas.gxtube.twitch.TwitchApi.about(login) }
+            "Panels ${a.panels.size} (${a.panels.take(3).joinToString { it.title }}), zuletzt live ${a.lastLive?.title?.take(30)}, Termine ${a.schedule.size}"
+        }
+        de.abilas.gxtube.twitch.TwitchVideoType.entries.forEach { t ->
+            report("Twitch-Videos ${t.label}") {
+                val p = runBlocking { de.abilas.gxtube.twitch.TwitchApi.channelVideos("montanablack88", t) }
+                "${p.items.size}, weitere: ${p.next != null}, erstes: ${p.items.firstOrNull()?.title?.take(40)}"
+            }
+        }
+    }
 }

@@ -55,6 +55,12 @@ class AppNav(private val nav: NavHostController) {
         nav.navigate("twitch/channel?login=" + Uri.encode(login))
     }
 
+    /** Twitch-Suche (z. B. nach einem Tag), unabhängig vom Umschalter oben. */
+    fun openTwitchSearch(query: String) {
+        PlayerController.expanded.value = false
+        nav.navigate("twitch/search?q=" + Uri.encode(query))
+    }
+
     fun openTwitchCategory(name: String) {
         PlayerController.expanded.value = false
         nav.navigate("twitch/category?name=" + Uri.encode(name))

@@ -26,6 +26,8 @@ data class VideoItem(
     /** Twitch: Kategorie (Anzeige-Name) und ihr Name für die Kategorie-Seite */
     val game: String? = null,
     val gameName: String? = null,
+    /** Twitch: Tags des Streams ("Deutsch", "Gaming" …) */
+    val tags: List<String> = emptyList(),
 ) {
     /** Twitch-Stream ('twitch:<login>'), -VOD ('twitch-vod:<id>') oder -Clip ('twitch-clip:<slug>') statt YouTube-Video */
     val isTwitch: Boolean get() = id.startsWith("twitch:") || id.startsWith("twitch-vod:") || id.startsWith("twitch-clip:")

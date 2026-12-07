@@ -82,6 +82,7 @@ import de.abilas.gxtube.ui.components.ShortCardPlaceholder
 import de.abilas.gxtube.ui.components.Avatar
 import de.abilas.gxtube.ui.components.BackTopBar
 import de.abilas.gxtube.ui.components.Chip
+import de.abilas.gxtube.ui.components.rememberCollapsingHeader
 import de.abilas.gxtube.ui.components.ErrorBox
 import de.abilas.gxtube.ui.components.LoadMoreEffect
 import de.abilas.gxtube.ui.components.LoadingBox
@@ -179,40 +180,6 @@ class ChannelViewModel(private val url: String) : ViewModel() {
     }
 }
 
-/** Kopfbereich, der beim Hochscrollen der Liste darunter verschwindet und beim Herunterziehen wiederkommt. */
-@Stable
-private class CollapsingHeader {
-    var height by mutableIntStateOf(0)
-    var offset by mutableFloatStateOf(0f)
-
-    private fun shift(dy: Float): Offset {
-        val new = (offset + dy).coerceIn(-height.toFloat(), 0f)
-        val used = new - offset
-        offset = new
-        return Offset(0f, used)
-    }
-
-    val connection = object : NestedScrollConnection {
-        // Nach oben: erst den Kopf einklappen, dann die Liste scrollen
-        override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset =
-            if (available.y < 0f) shift(available.y) else Offset.Zero
-
-        // Nach unten: erst die Liste bis oben, dann den Kopf wieder ausklappen
-        override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset =
-            if (available.y > 0f) shift(available.y) else Offset.Zero
-    }
-
-    val modifier: Modifier = Modifier
-        .clipToBounds()
-        .layout { measurable, constraints ->
-            val p = measurable.measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
-            height = p.height
-            if (offset < -p.height) offset = -p.height.toFloat()
-            val y = offset.roundToInt()
-            layout(p.width, (p.height + y).coerceAtLeast(0)) { p.place(0, y) }
-        }
-}
-
 @Composable
 fun ChannelScreen(url: String) {
     val vm: ChannelViewModel = viewModel(key = "channel-$url") { ChannelViewModel(url) }
@@ -244,7 +211,7 @@ fun ChannelScreen(url: String) {
         val tabs = p.tabs.filter { lib.settings.shortsEnabled || it.key != "shorts" }
         val pager = rememberPagerState(initialPage = vm.selected.coerceIn(0, (tabs.size - 1).coerceAtLeast(0))) { tabs.size }
         val scope = rememberCoroutineScope()
-        val header = remember { CollapsingHeader() }
+        val header = rememberCollapsingHeader()
 
         LaunchedEffect(pager, tabs) {
             snapshotFlow { pager.currentPage }.collect { i ->

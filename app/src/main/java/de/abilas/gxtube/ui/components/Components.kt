@@ -227,6 +227,11 @@ fun VideoCard(
     modifier: Modifier = Modifier,
     extraMenu: List<MenuAction> = emptyList(),
 ) {
+    // Laufende Twitch-Streams sehen aus wie in der Twitch-App
+    if (video.isTwitch && video.isLive) {
+        StreamCard(video, onClick, modifier, extraMenu)
+        return
+    }
     val nav = LocalNav.current
     Column(
         modifier
