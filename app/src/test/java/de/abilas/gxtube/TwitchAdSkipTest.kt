@@ -37,6 +37,10 @@ class TwitchAdSkipTest {
         var adSeconds = 30.0
         /** fMP4-Stream (Bild und Ton in MP4-Stücken) statt MPEG-TS */
         var fmp4 = false
+        /** Nur die Werbestücke in fMP4 (wie bei Twitch in MPEG-TS-Kanälen) */
+        var adFmp4 = false
+        /** Werbung in dieser Sitzung erst ab diesem Stück (davor noch Live-Stücke im Fenster) */
+        val adFrom = HashMap<String, Int>()
         /** Sitzungen, deren Playlist so viele Millisekunden auf sich warten lässt */
         val slow = ConcurrentHashMap<String, Long>()
         /** Wie oft die Playlist einer Sitzung geholt wurde */
@@ -68,11 +72,16 @@ class TwitchAdSkipTest {
                 )
             }
             if (fmp4) b.append("#EXT-X-MAP:URI=\"https://video-edge.example/$session/init.mp4\"\n")
+            var prevAd: Boolean? = null
             for (n in end - 5 until end) {
-                val segAd = ad || (tl && n < end - liveTail)
+                val segAd = (ad && n >= (adFrom[session] ?: Int.MIN_VALUE)) || (tl && n < end - liveTail)
+                val adMp4 = adFmp4 && segAd
+                if (!fmp4 && adFmp4 && prevAd != null && prevAd != segAd) b.append("#EXT-X-DISCONTINUITY\n")
+                if (adMp4 && prevAd != true) b.append("#EXT-X-MAP:URI=\"https://video-edge.example/ad/init.mp4\"\n")
+                prevAd = segAd
                 b.append("#EXT-X-PROGRAM-DATE-TIME:${Instant.ofEpochMilli(T0 + n * 2000L)}\n")
                 b.append(if (segAd) "#EXTINF:2.000,Amazon|1\n" else "#EXTINF:2.000,live\n")
-                b.append("https://video-edge.example/$session/$n.${if (fmp4) "mp4" else "ts"}\n")
+                b.append("https://video-edge.example/$session/$n.${if (fmp4 || adMp4) "mp4" else "ts"}\n")
             }
             return b.toString()
         }
@@ -433,6 +442,96 @@ class TwitchAdSkipTest {
         assertEquals(0, hold(p))
         refresh(ab)
         assertEquals("dieselbe Werbung nicht doppelt gemeldet", 1, tw.spoofCalls)
+    }
+
+    // ---- Start-Werbung: noch kein Live-Stück gesehen, das Format ist offen. Das schwarze Ersatz-Stück ist
+    // MPEG-TS – in einem fMP4-Stream bricht es den Decoder (Absturz).
+
+    private val everyone = listOf("native", "popout", "frontpage", "mobile_web", "site", "autoplay", "picture-by-picture")
+
+    @Test
+    fun preRollOnAnFmp4ChannelIsNeverHeldWithMpegTs() {
+        val tw = FakeTwitch()
+        tw.fmp4 = true
+        tw.ads += everyone
+        val events = ArrayList<String>()
+        val ab = player(tw, events)
+        val p = refresh(ab)
+        assertEquals("kein MPEG-TS-Stück im fMP4-Stream", 0, hold(p))
+        assertTrue(events.toString(), events.any { it.contains("Masked(hold=false)") })
+        tw.head++
+        assertEquals(0, hold(refresh(ab)))
+    }
+
+    @Test
+    fun preRollOnAnMpegTsChannelIsHeldBlack() {
+        val tw = FakeTwitch()
+        tw.ads += everyone
+        val p = refresh(player(tw, ArrayList()))
+        assertTrue(hold(p) > 0)
+        assertTrue(p.segs.all { !it.ad || it.uri.startsWith(TwitchAdBlock.HOLD_URL) })
+    }
+
+    @Test
+    fun aBackupTellsTheFormatWhenTheOwnPlaylistIsAllAds() {
+        val tw = FakeTwitch()
+        tw.adFmp4 = true // die Werbung kommt als fMP4, der Kanal ist MPEG-TS
+        tw.ads += everyone
+        everyone.drop(1).forEach { tw.adFrom[it] = tw.head - 2 } // die Ersatz-Sitzungen haben noch Live-Stücke
+        val p = refresh(player(tw, ArrayList()))
+        assertTrue("MPEG-TS erkannt: schwarzes Ersatzbild statt verdeckter Werbung", hold(p) > 0)
+    }
+
+    // ---- Kanalwechsel: ExoPlayer bricht das Laden per Unterbrechung ab
+
+    @Test
+    fun anInterruptedLoadStopsAtOnceInsteadOfHanging() {
+        val tw = FakeTwitch()
+        val ab = player(tw, ArrayList())
+        refresh(ab)
+        tw.ads += listOf("native", "popout", "frontpage", "mobile_web", "site")
+        tw.slow["autoplay"] = 3000
+        tw.slow["picture-by-picture"] = 3000
+        tw.head++
+        var error: Throwable? = null
+        val loader = Thread {
+            try {
+                ab.handle(media)
+            } catch (e: Throwable) {
+                error = e
+            }
+        }
+        loader.start()
+        Thread.sleep(150)
+        val t0 = System.nanoTime()
+        loader.interrupt()
+        loader.join(5000)
+        val ms = (System.nanoTime() - t0) / 1_000_000
+        assertFalse("Laden hängt noch", loader.isAlive)
+        assertTrue("schnell abgebrochen ($ms ms)", ms < 1000)
+        assertTrue("Abbruch weitergegeben: $error", error is java.io.InterruptedIOException)
+    }
+
+    // ---- Speicher: Aufräumen darf die laufende Variante nicht erwischen
+
+    @Test
+    fun manyChannelsStayBoundedAndTheCurrentStreamKeepsWorking() {
+        val tw = FakeTwitch()
+        val ab = player(tw, ArrayList())
+        refresh(ab)
+        repeat(500) { i ->
+            ab.handle("https://usher.ttvnw.net/api/channel/hls/kanal$i.m3u8?token=kanal$i&sig=x")
+            if (i % 50 == 0) refresh(ab) // der laufende Stream holt weiter seine Playlist
+        }
+        repeat(100) { ab.handle(usher) } // und verbindet sich oft neu
+        val (channels, urls, tokens) = ab.cacheSizes()
+        assertTrue("Kanäle: $channels", channels <= 4)
+        assertTrue("Adressen: $urls", urls <= 20)
+        assertTrue("Tokens: $tokens", tokens <= 30)
+        tw.ads += listOf("native", "popout", "frontpage", "mobile_web", "site", "autoplay")
+        tw.head++
+        val p = refresh(ab)
+        assertFalse("die Werbung wird weiter gefiltert", p.segs.any { it.ad })
     }
 
     private companion object {

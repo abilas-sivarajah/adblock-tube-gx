@@ -18,6 +18,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.nio.channels.ClosedByInterruptException
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -32,6 +34,19 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.random.Random
+
+/**
+ * Abgebrochen? ExoPlayer unterbricht den Lade-Thread (Kanalwechsel, Stopp). Nicht an der Fehlerklasse erkennbar:
+ * Auch eine Zeitüberschreitung von OkHttp ist eine InterruptedIOException – deshalb zählt das Flag des Threads.
+ */
+private fun Throwable.isInterruption() =
+    this is InterruptedException || this is ClosedByInterruptException || Thread.currentThread().isInterrupted
+
+/** Für den Abbruch: das Flag bleibt gesetzt, damit auch alles Weitere auf diesem Thread sofort aufhört. */
+private fun interrupted(): InterruptedIOException {
+    Thread.currentThread().interrupt()
+    return InterruptedIOException("abgebrochen")
+}
 
 /**
  * Twitch-Werbeblocker für ExoPlayer – die Kotlin-Fassung von `twitch_worker.js` aus Adblock GX
@@ -96,7 +111,8 @@ class TwitchAdBlock(
     private val scanner = Executors.newCachedThreadPool { r -> Thread(r, "twitch-adblock").apply { isDaemon = true } }
 
     private val contexts = ConcurrentHashMap<String, Ctx>()
-    private val variantIndex = ConcurrentHashMap<String, Pair<Ctx, Variant>>()
+    /** Adresse einer Media-Playlist → Kanal und Variante, älteste zuerst (zum Aufräumen, siehe [cleanUp]) */
+    private val variantIndex = LinkedHashMap<String, VariantRef>()
     private val tokens = ConcurrentHashMap<String, Token>()
     private val recentSpoofedAdIds = ConcurrentHashMap<String, Long>()
     /** Werbe-ID -> Zeitpunkt des letzten gescheiterten Versuchs (nicht bei jeder Aktualisierung erneut melden) */
@@ -126,6 +142,9 @@ class TwitchAdBlock(
                 withoutAudioOnly(text)
             } else processMediaPlaylist(url, text)
         } catch (e: Exception) {
+            // ExoPlayer bricht das Laden per Unterbrechung ab (z. B. beim Kanalwechsel): weitergeben, nicht
+            // die alte Playlist liefern – sonst lief das Abgebrochene weiter und das neue Laden hing dahinter
+            if (e.isInterruption() || Thread.currentThread().isInterrupted) throw interrupted()
             Log.w(TAG, "Playlist nicht umgeschrieben", e)
             text
         }
@@ -267,7 +286,12 @@ class TwitchAdBlock(
         @Volatile var scan: Future<Backup?>? = null
         var cleanStreak = 0
         var natLastSeq: Long? = null
-        var fmp4: Boolean? = null
+        /** fMP4 (true) oder MPEG-TS (false)? null: noch kein Live-Stück gesehen */
+        @Volatile var fmp4: Boolean? = null
+        /** Die Werbestücke der eigenen Playlist sind fMP4 (zählt nur, solange [fmp4] offen ist) */
+        @Volatile var adFmp4 = false
+        /** Zuletzt benutzt (Master- oder Media-Playlist) – beim Aufräumen bleiben die neuesten Kanäle */
+        @Volatile var lastUsed = 0L
         var wait: Pair<String, Long>? = null
         var usher = ""
         var nativeId = "native:0"
@@ -289,6 +313,9 @@ class TwitchAdBlock(
 
     private class Token(val value: String, val signature: String, val until: Long)
 
+    /** Eine Variante aus der [gen]-ten Master-Playlist des Kanals [ctx] */
+    private class VariantRef(val ctx: Ctx, val want: Variant, val gen: Int)
+
     private fun now() = System.currentTimeMillis()
 
     // ------------------------------------------------------------ Master-Playlist
@@ -306,6 +333,7 @@ class TwitchAdBlock(
 
     private fun registerMaster(u: Usher, url: String, text: String) {
         val ctx = contexts.getOrPut(u.key) { Ctx(u.key, u.login, u.vod) }
+        ctx.lastUsed = now()
         synchronized(ctx.lock) {
             ctx.usher = url
             ctx.gen++
@@ -315,24 +343,59 @@ class TwitchAdBlock(
             if (!ctx.tl.switched) ctx.tl = Timeline(ctx.nativeId)
             val list = parseVariants(text, url)
             ctx.variants = list
-            list.forEach { v ->
-                variantIndex[v.uri] = ctx to v
-                if (v.raw != v.uri) variantIndex[v.raw] = ctx to v
+            synchronized(variantIndex) {
+                list.forEach { v ->
+                    val ref = VariantRef(ctx, v, ctx.gen)
+                    // neu eingereiht: Was gerade gebraucht wird, steht hinten und wird zuletzt aufgeräumt
+                    variantIndex.remove(v.uri)
+                    variantIndex[v.uri] = ref
+                    if (v.raw != v.uri) {
+                        variantIndex.remove(v.raw)
+                        variantIndex[v.raw] = ref
+                    }
+                }
             }
         }
-        while (variantIndex.size > 400) variantIndex.keys().nextElement()?.let { variantIndex.remove(it) }
+        cleanUp(ctx)
     }
 
-    private fun lookupVariant(url: String): Pair<Ctx, Variant>? {
-        variantIndex[url]?.let { return it }
-        if (!url.contains("_HLS_")) return null
-        return variantIndex[url.replace(Regex("([?&])_HLS_[a-z]+=[^&]*&?", RegexOption.IGNORE_CASE), "$1").trimEnd('?', '&')]
+    /**
+     * Aufräumen, damit der Speicher nicht endlos wächst: nur die zuletzt benutzten [MAX_CHANNELS] Kanäle, je Kanal
+     * die Adressen der letzten zwei Master-Playlists, keine abgelaufenen Tokens. Die neueste Master-Playlist eines
+     * Kanals bleibt immer – früher konnte das Aufräumen die gerade laufende Variante erwischen (dann kam die
+     * Werbung ungefiltert durch).
+     */
+    private fun cleanUp(current: Ctx) {
+        val drop = contexts.values.filter { it !== current }.sortedByDescending { it.lastUsed }.drop(MAX_CHANNELS - 1).toSet()
+        drop.forEach { contexts.remove(it.key, it) }
+        synchronized(variantIndex) {
+            variantIndex.values.removeIf { it.ctx in drop || it.gen < it.ctx.gen - 1 }
+            val it = variantIndex.values.iterator()
+            while (variantIndex.size > MAX_VARIANTS && it.hasNext()) {
+                val r = it.next()
+                if (r.gen != r.ctx.gen) it.remove()
+            }
+        }
+        val t = now()
+        tokens.entries.removeIf { (k, tok) -> tok.until <= t || drop.any { k.startsWith(it.key + "|") } }
+        // Zeitleiste: nur die Playlists, die es noch gibt
+        synchronized(current.lock) { current.tl.hist.keys.removeIf { k -> lookupVariant(k)?.first !== current } }
+    }
+
+    /** Nur für Tests: Kanäle, bekannte Playlist-Adressen, Tokens */
+    internal fun cacheSizes(): Triple<Int, Int, Int> = Triple(contexts.size, synchronized(variantIndex) { variantIndex.size }, tokens.size)
+
+    private fun lookupVariant(url: String): Pair<Ctx, Variant>? = synchronized(variantIndex) {
+        val ref = variantIndex[url]
+            ?: if (url.contains("_HLS_")) variantIndex[url.replace(Regex("([?&])_HLS_[a-z]+=[^&]*&?", RegexOption.IGNORE_CASE), "$1").trimEnd('?', '&')] else null
+        ref?.let { it.ctx to it.want }
     }
 
     private fun processMediaPlaylist(url: String, text: String): String {
         val v = lookupVariant(url)
         if (v != null) {
             val (ctx, want) = v
+            ctx.lastUsed = now()
             return synchronized(ctx.lock) {
                 if (ctx.vod != null) processVod(text) else processLive(ctx, url, want, text)
             }
@@ -496,7 +559,7 @@ class TwitchAdBlock(
         if (natAds && adSpoofing && nat.segs.last().ad) {
             val adText = curText
             if (within(scanner.submit<Boolean> { notifyAdComplete(ctx, adText) }, T.SPOOF_WAIT) == true) {
-                runCatching {
+                try {
                     val freshText = fetchText(url)
                     val freshNat = parseMedia(freshText, url)
                     if (freshNat.segs.isNotEmpty() && !freshNat.ended) {
@@ -510,6 +573,8 @@ class TwitchAdBlock(
                             nat = freshNat
                         }
                     }
+                } catch (e: Exception) {
+                    if (e.isInterruption()) throw interrupted()
                 }
             }
         }
@@ -639,15 +704,31 @@ class TwitchAdBlock(
         val lastSeq = nat.segs.last().seq
         if (ads) ctx.cleanStreak = 0
         else if (ctx.natLastSeq == null || lastSeq > ctx.natLastSeq!!) ctx.cleanStreak++ // nur neue Playlists zählen
-        // fMP4 oder MPEG-TS? Das sagen die Live-Stücke (Werbung kann als fMP4 in einem MPEG-TS-Stream kommen) –
-        // auch solange eine Werbung, die vorbei ist, noch im Fenster steht: Sonst blieb das Format minutenlang offen
-        val live = nat.segs.filter { !it.ad }
-        if (live.isNotEmpty()) ctx.fmp4 = live.any { it.map != null }
+        learnFormat(ctx, nat.segs, own = true)
         ctx.natLastSeq = lastSeq
     }
 
-    private fun canHold(ctx: Ctx, want: Variant) =
-        ctx.vod == null && want.family != "hevc" && want.family != "av1" && ctx.fmp4 != true
+    /**
+     * fMP4 oder MPEG-TS? Das sagen die Live-Stücke (Werbung kann als fMP4 in einem MPEG-TS-Stream kommen) – auch
+     * solange eine Werbung, die vorbei ist, noch im Fenster steht. Eine Ersatz-Sitzung ist derselbe Stream: Sie
+     * verrät das Format, wenn die eigene Playlist nur Werbung hat (Start-Werbung).
+     */
+    private fun learnFormat(ctx: Ctx, segs: List<Seg>, own: Boolean) {
+        val f = formatOf(segs)
+        if (f != null && (own || ctx.fmp4 == null)) ctx.fmp4 = f
+        if (own && f == null) ctx.adFmp4 = segs.any(::isFmp4Seg)
+    }
+
+    /**
+     * Das schwarze Ersatz-Stück ist MPEG-TS: In einem fMP4-Stream bricht es den Decoder. Solange das Format offen
+     * ist (Start-Werbung), entscheiden die Werbestücke: Sind sie fMP4, ist es der Stream womöglich auch; sind sie
+     * MPEG-TS, bekommt der Player ohnehin MPEG-TS.
+     */
+    private fun canHold(ctx: Ctx, want: Variant): Boolean {
+        if (ctx.vod != null || want.family == "hevc" || want.family == "av1") return false
+        val f = ctx.fmp4
+        return if (f == null) !ctx.adFmp4 else !f
+    }
 
     private fun startAd(ctx: Ctx) {
         if (ctx.inAd) return
@@ -692,6 +773,8 @@ class TwitchAdBlock(
         f.get(ms, TimeUnit.MILLISECONDS)
     } catch (_: TimeoutException) {
         null
+    } catch (_: InterruptedException) {
+        throw interrupted()
     } catch (_: Exception) {
         null
     }
@@ -706,7 +789,11 @@ class TwitchAdBlock(
             val got = ArrayList<R>()
             val deadline = System.nanoTime() + ms * 1_000_000
             repeat(count) {
-                val r = done.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS) ?: return got
+                val r = try {
+                    done.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
+                } catch (_: InterruptedException) {
+                    throw interrupted()
+                } ?: return got
                 got += r
                 if (r.any(good)) return got
             }
@@ -844,6 +931,7 @@ class TwitchAdBlock(
                 val text = fetchText(v.uri)
                 val parsed = parseMedia(text, v.uri)
                 if (parsed.segs.isEmpty() || parsed.ended) throw IOException("leere Playlist")
+                learnFormat(ctx, parsed.segs, own = false)
                 val ads = hasAds(text)
                 sess.lastLook = now()
                 sess.errors = 0
@@ -860,6 +948,8 @@ class TwitchAdBlock(
                 }
                 return Backup(type, "$type:${sess.id}", sess, parsed, text, ads, type in LQ_TYPES, v.res, want, !ads && proven(sess))
             } catch (e: Exception) {
+                // abgebrochen (Kanalwechsel): die Sitzung ist nicht kaputt – nicht als Fehler zählen
+                if (e.isInterruption()) throw interrupted()
                 if (!fresh) { // die alte Sitzung ist abgelaufen: einmal mit einer neuen
                     s!!.variants = null
                     return@repeat
@@ -1039,6 +1129,19 @@ class TwitchAdBlock(
         const val HOLD_URL = "https://www.twitch.tv/__adblock_gx_hold.ts"
         private const val SPOOF_RETRY_MS = 60_000L
         const val GQL_EVENT_HASH = "7e6c69e6eb59f8ccb97ab73686f3d8b7d85a72a0298745ccd8bfc68e4054ca5b"
+        /** So viele Kanäle merkt sich der Werbeblocker (Ersatz-Sitzungen, Zeitleiste) – ältere werden aufgeräumt */
+        private const val MAX_CHANNELS = 4
+        /** Notbremse für die bekannten Playlist-Adressen */
+        private const val MAX_VARIANTS = 200
+        private val FMP4_URI = Regex("\\.(mp4|m4s|m4v|cmfv)(\\?|$)", RegexOption.IGNORE_CASE)
+
+        private fun isFmp4Seg(s: Seg) = s.map != null || FMP4_URI.containsMatchIn(s.uri)
+
+        /** fMP4 (true) oder MPEG-TS (false) nach den Live-Stücken – null: keins in [segs] */
+        internal fun formatOf(segs: List<Seg>): Boolean? {
+            val live = segs.filter { !it.ad }
+            return if (live.isEmpty()) null else live.any(::isFmp4Seg)
+        }
         val sharedDeviceId: String = randomHex(32)
         val sharedSessionId: String = randomHex(16)
         /** Nur 360p, aber schnell und meist werbefrei – zwei getrennte Sitzungen, damit eine Werbung nicht beide trifft */
