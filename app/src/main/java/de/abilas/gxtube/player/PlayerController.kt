@@ -2,6 +2,7 @@ package de.abilas.gxtube.player
 
 import android.app.Application
 import android.content.ComponentName
+import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -10,14 +11,22 @@ import android.util.Log
 import androidx.core.content.getSystemService
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.PlayerMessage
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.text.TextRenderer
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
@@ -82,6 +91,9 @@ data class NowPlaying(
     val caption: StreamResolver.CaptionTrack? = null,
     /** Qualität automatisch (ExoPlayer schaltet nach Leitung) statt fest gewählt */
     val autoQuality: Boolean = true,
+    /** Tonspuren (Original, Synchronfassungen), wenn es mehrere gibt, und die gewählte (null = Original) */
+    val audioTracks: List<StreamResolver.AudioOption> = emptyList(),
+    val audioTrack: String? = null,
 ) {
     /** Kapitel: von YouTube (Kanal oder automatisch erzeugt), sonst aus SponsorBlock. */
     val chapters: List<Chapter>
@@ -146,6 +158,12 @@ object PlayerController {
     private var lastSkip: SponsorSegment? = null
     /** Gewählte Untertitel (bleiben beim Qualitätswechsel). */
     private var captionChoice: StreamResolver.CaptionTrack? = null
+    /** Gewählte Tonspur (audioTrackId, null = Original). */
+    private var audioChoice: String? = null
+    /** Höhen, zwischen denen die aktuelle Quelle ohne Neuladen wechseln kann (leer = nur durch Neuladen). */
+    private var sourceLadder: List<Int> = emptyList()
+    /** Tonspuren der aktuellen Quelle: audioTrackId → AdaptationSet (leer = nur durch Neuladen). */
+    private var sourceAudioSets: Map<String, Int> = emptyMap()
 
     private val _speed = MutableStateFlow(1f)
     val speed: StateFlow<Float> = _speed.asStateFlow()
@@ -184,7 +202,22 @@ object PlayerController {
     }
 
     private fun createPlayer(): ExoPlayer {
-        val p = ExoPlayer.Builder(app)
+        // Untertitel kommen als ganze Datei (WebVTT, TTML, SRT) und werden erst beim Abspielen zerlegt – so lädt
+        // nur die gewählte Sprache, und der Wechsel braucht kein Neuladen (siehe StreamResolver.subtitleSource)
+        val renderers = object : DefaultRenderersFactory(app) {
+            override fun buildTextRenderers(
+                context: Context,
+                output: TextOutput,
+                outputLooper: Looper,
+                extensionRendererMode: Int,
+                out: ArrayList<Renderer>,
+            ) {
+                out.add(TextRenderer(output, outputLooper).apply { experimentalSetLegacyDecodingEnabled(true) })
+            }
+        }.setEnableDecoderFallback(true)
+        val p = ExoPlayer.Builder(app, renderers)
+            // Videoqualität: nach Leitung oder fest, Wechsel ohne Neuladen (siehe QualitySelection)
+            .setTrackSelector(DefaultTrackSelector(app, QualitySelection.Factory()))
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -197,12 +230,24 @@ object PlayerController {
             .setSeekBackIncrementMs(10_000)
             .setSeekForwardIncrementMs(10_000)
             .build()
+        // Die Qualität bestimmen Einstellungen und Auswahl im Player, nicht die Bildschirmgröße (sonst gäbe es
+        // auf einem Full-HD-Handy nie 1440p, auch wenn man sie ausdrücklich wählt)
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().clearViewportSizeConstraints().build()
         p.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) onEnded()
             }
 
             override fun onPlayerError(error: PlaybackException) = handleError(error)
+
+            override fun onTracksChanged(tracks: Tracks) {
+                // Gewählte Untertitel und Tonspur genau festlegen, sobald die Spuren der Quelle bekannt sind
+                val n = _now.value ?: return
+                if (n.video.isTwitch || _remote.value || tracks.isEmpty) return
+                val overrides = player.trackSelectionParameters.overrides.keys
+                captionChoice?.let { c -> if (overrides.none { it.type == C.TRACK_TYPE_TEXT }) applyCaptionSelection(c) }
+                if (audioChoice != null && overrides.none { it.type == C.TRACK_TYPE_AUDIO }) applyAudioSelection()
+            }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 // Automatische Qualität: anzeigen, was gerade wirklich läuft
@@ -289,16 +334,27 @@ object PlayerController {
         qualityJob?.cancel()
         skippedSegments.clear()
         resetSponsorState()
-        if (_now.value?.video?.id != video.id) captionChoice = null
+        if (_now.value?.video?.id != video.id) {
+            captionChoice = null
+            audioChoice = null
+        }
+        sourceLadder = emptyList()
+        sourceAudioSets = emptyMap()
         player.stop()
         player.clearMediaItems()
         player.repeatMode = if (shorts) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         val queueIndex = queue.indexOfFirst { it.id == video.id }
         _now.value = NowPlaying(video = video, queue = queue, queueIndex = queueIndex)
-        // Qualitätswahl von Twitch gilt nicht für das nächste Video
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().clearVideoSizeConstraints().build()
+        // Qualitätswahl von Twitch, Untertitel und Tonspur des vorigen Videos gelten nicht für das nächste
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .clearVideoSizeConstraints()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            .build()
 
         if (video.isTwitch) {
+            // Twitch wählt die Qualität über die Parameter des Players (siehe setTwitchQuality)
+            QualityTarget.reset()
             loadJob = scope.launch { loadTwitch(video, startMs, queue, queueIndex, autoPlay) }
             return
         }
@@ -314,20 +370,28 @@ object PlayerController {
                 val related = YouTubeRepo.relatedOf(info)
                 val live = info.streamType == StreamType.LIVE_STREAM || info.streamType == StreamType.AUDIO_LIVE_STREAM
                 val item = mediaItem(enriched)
-                val maxHeight = qualityOverride ?: preferredHeight(shorts)
+                val cap = preferredHeight(shorts)
+                val maxHeight = qualityOverride ?: cap
                 val captions = if (live) emptyList() else StreamResolver.captionTracks(info)
+                val audioTracks = if (live) emptyList() else StreamResolver.audioTracks(info)
+                audioChoice = audioChoice?.takeIf { id -> audioTracks.any { it.id == id } }
                 // Untertitel: gewählte behalten, sonst automatisch in der eingestellten Sprache
                 val caption = captionChoice?.let { c -> captions.firstOrNull { it.key == c.key } }
                     ?: if (!shorts && settings0.captions) preferredCaption(captions, settings0.captionLang) else null
                 captionChoice = caption
+                // Alle Qualitäten, Tonspuren und Untertitel in eine Quelle – gewechselt wird dann ohne Neuladen
+                QualityTarget.set(qualityOverride ?: 0, cap)
                 val resolved = withContext(Dispatchers.Default) {
-                    StreamResolver.resolve(app, info, maxHeight, item, adaptive = qualityOverride == null, caption = caption)
+                    StreamResolver.resolve(app, info, maxHeight, item, adaptive = true, captions = captions, audioTrack = audioChoice)
                 }
                 val resume = if (live) 0L else startMs ?: resumePosition(enriched.id, info.duration * 1000)
 
+                sourceLadder = resolved.ladder
+                sourceAudioSets = resolved.audioSets
                 if (live) player.setMediaSource(resolved.source, true)
                 else player.setMediaSource(resolved.source, resume)
                 applyCaptionSelection(caption)
+                applyAudioSelection()
                 player.setPlaybackSpeed(if (shorts) 1f else _speed.value)
                 player.prepare()
                 // App inzwischen im Hintergrund und Hintergrundwiedergabe aus: nicht von selbst losspielen
@@ -341,7 +405,8 @@ object PlayerController {
                     info = info,
                     loading = false,
                     options = resolved.options,
-                    height = resolved.height,
+                    height = qualityOverride?.takeIf { resolved.ladder.isNotEmpty() }?.let { QualityTarget.closest(resolved.ladder, it) }
+                        ?: resolved.height,
                     related = related,
                     aspect = aspect,
                     isLive = live,
@@ -349,7 +414,9 @@ object PlayerController {
                     queueIndex = queueIndex,
                     captions = captions,
                     caption = caption,
-                    autoQuality = resolved.adaptive || qualityOverride == null && resolved.options.size <= 1,
+                    autoQuality = qualityOverride == null && (resolved.adaptive || resolved.options.size <= 1),
+                    audioTracks = audioTracks,
+                    audioTrack = audioChoice,
                 )
                 ensureService()
                 startTicker()
@@ -543,39 +610,100 @@ object PlayerController {
         player.setPlaybackSpeed(value)
     }
 
-    /** Qualität fest wählen ([height] > 0) oder automatisch (0: nach Leitung, höchstens wie eingestellt). */
+    /**
+     * Qualität fest wählen ([height] > 0) oder automatisch (0: nach Leitung, höchstens wie eingestellt). Steckt die
+     * Stufe schon in der Quelle (fast immer), wechselt nur die Spur – ohne Neuladen, das Bild läuft weiter.
+     */
     fun setQuality(height: Int) {
         val n = _now.value ?: return
         if (n.video.isTwitch) return setTwitchQuality(height)
         // Beim Streamen wählt der PC die Qualität selbst
         if (_remote.value) return
         val info = n.info ?: return
+        val auto = height <= 0
+        val cap = preferredHeight(_mode.value == PlayerMode.SHORTS)
         qualityOverride = height.takeIf { it > 0 }
-        val auto = qualityOverride == null
-        val maxHeight = qualityOverride ?: preferredHeight(_mode.value == PlayerMode.SHORTS)
+        QualityTarget.set(qualityOverride ?: 0, cap)
+        if (sourceLadder.isNotEmpty() && (auto || height in sourceLadder)) {
+            qualityJob?.cancel()
+            _now.update { it?.copy(height = if (auto) it.height else height, autoQuality = auto) }
+            return
+        }
+        // Stufe nicht in der Quelle (anderer Codec, nur als kombinierter Stream): mit ihr neu laden
+        rebuildSource(n, info, qualityOverride ?: cap, adaptive = auto, error = "Qualität konnte nicht gewechselt werden") { r ->
+            _now.update { it?.copy(height = r.height, autoQuality = auto && r.adaptive) }
+        }
+    }
+
+    /**
+     * Quelle neu aufbauen und an derselben Stelle weiterspielen – nur noch, wenn ein Wechsel nicht innerhalb der
+     * Quelle geht (Qualität eines anderen Codecs, Tonspur bei fester Qualität ohne DASH-Manifest).
+     */
+    private fun rebuildSource(
+        n: NowPlaying,
+        info: StreamInfo,
+        maxHeight: Int,
+        adaptive: Boolean,
+        error: String,
+        done: (StreamResolver.Resolved) -> Unit,
+    ) {
         qualityJob?.cancel()
         qualityJob = scope.launch {
             try {
                 val resolved = withContext(Dispatchers.Default) {
-                    StreamResolver.resolve(app, info, maxHeight, mediaItem(n.video), adaptive = auto, caption = captionChoice)
+                    StreamResolver.resolve(app, info, maxHeight, mediaItem(n.video), adaptive = adaptive, captions = n.captions, audioTrack = audioChoice)
                 }
                 // Inzwischen ein anderes Video oder auf den PC gewechselt: nichts mehr ersetzen
                 if (_now.value?.video?.id != n.video.id || _remote.value) return@launch
                 // Position erst jetzt lesen – das Video lief während des Ladens weiter
                 val pos = player.currentPosition
                 val wasPlaying = player.playWhenReady
+                sourceLadder = resolved.ladder
+                sourceAudioSets = resolved.audioSets
                 player.setMediaSource(resolved.source, pos)
                 applyCaptionSelection(captionChoice)
+                applyAudioSelection()
                 player.prepare()
                 player.playWhenReady = wasPlaying
                 scheduleSponsorMessages(_now.value?.segments.orEmpty())
-                _now.update { it?.copy(height = resolved.height, autoQuality = auto && resolved.adaptive) }
+                done(resolved)
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                _messages.tryEmit("Qualität konnte nicht gewechselt werden")
+                Log.w(TAG, error, t)
+                _messages.tryEmit(error)
             }
         }
+    }
+
+    // ------------------------------------------------------------ Tonspur
+
+    /** Tonspur [audioChoice] festlegen (null: ExoPlayer nimmt das Original – im Manifest als "main" markiert). */
+    private fun applyAudioSelection() {
+        val b = player.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+        val setId = audioChoice?.let { sourceAudioSets[it] }?.toString()
+        if (setId != null) {
+            player.currentTracks.groups
+                .firstOrNull { g -> g.type == C.TRACK_TYPE_AUDIO && g.mediaTrackGroup.id.let { it == setId || it.endsWith(":$setId") } }
+                ?.let { b.setOverrideForType(TrackSelectionOverride(it.mediaTrackGroup, 0)) }
+        }
+        player.trackSelectionParameters = b.build()
+    }
+
+    /** Tonspur wählen (Original / Synchronfassung): in der Quelle umschalten, sonst mit dieser Spur neu laden. */
+    fun setAudioTrack(id: String?) {
+        val n = _now.value ?: return
+        if (_remote.value || n.video.isTwitch) return
+        if (id != null && n.audioTracks.none { it.id == id }) return
+        audioChoice = id
+        _now.update { it?.copy(audioTrack = id) }
+        if (id == null || id in sourceAudioSets) {
+            applyAudioSelection()
+            return
+        }
+        val info = n.info ?: return
+        val maxHeight = qualityOverride ?: preferredHeight(_mode.value == PlayerMode.SHORTS)
+        rebuildSource(n, info, maxHeight, adaptive = true, error = "Tonspur konnte nicht gewechselt werden") { }
     }
 
     // ------------------------------------------------------------ Untertitel
@@ -587,48 +715,34 @@ object PlayerController {
         return tracks.firstOrNull { match(it) && !it.auto } ?: tracks.firstOrNull { match(it) }
     }
 
-    /** Textspur ein- oder ausschalten (die Untertitel stecken als eigene Spur in der Quelle). */
+    /**
+     * Textspur wählen: genau die Untertitel [track] (über ihre Kennung – Sprache allein reicht nicht, es gibt oft
+     * eigene und automatische in derselben Sprache), null = aus. Sind die Spuren noch nicht bekannt, gilt erst
+     * die Sprache; onTracksChanged legt die Spur dann genau fest.
+     */
     private fun applyCaptionSelection(track: StreamResolver.CaptionTrack?) {
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+        val b = player.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, track == null)
-            .apply { if (track != null) setPreferredTextLanguage(track.lang) }
-            .build()
+        if (track != null) {
+            b.setPreferredTextLanguage(track.lang)
+            trackGroup(C.TRACK_TYPE_TEXT) { f -> f.id == track.key || f.id?.endsWith(":" + track.key) == true }
+                ?.let { b.setOverrideForType(TrackSelectionOverride(it.mediaTrackGroup, 0)) }
+        }
+        player.trackSelectionParameters = b.build()
     }
 
-    /** Untertitel wählen (null = aus). Andere Sprache: Quelle mit dieser Spur neu aufbauen (kurzes Nachladen). */
+    /** Spurgruppe des Typs [type] in der aktuellen Quelle, deren erste Spur zu [match] passt. */
+    private fun trackGroup(type: Int, match: (Format) -> Boolean): Tracks.Group? =
+        player.currentTracks.groups.firstOrNull { g -> g.type == type && g.length > 0 && match(g.getTrackFormat(0)) }
+
+    /** Untertitel wählen (null = aus) – alle stecken schon in der Quelle, es wird nur umgeschaltet (kein Neuladen). */
     fun setCaption(track: StreamResolver.CaptionTrack?) {
         val n = _now.value ?: return
         if (_remote.value || n.video.isTwitch) return
-        if (track == null || track.key == n.caption?.key) {
-            captionChoice = track
-            applyCaptionSelection(track)
-            _now.update { it?.copy(caption = track) }
-            return
-        }
-        val info = n.info ?: return
         captionChoice = track
-        val maxHeight = qualityOverride ?: preferredHeight(_mode.value == PlayerMode.SHORTS)
-        qualityJob?.cancel()
-        qualityJob = scope.launch {
-            try {
-                val resolved = withContext(Dispatchers.Default) {
-                    StreamResolver.resolve(app, info, maxHeight, mediaItem(n.video), adaptive = qualityOverride == null, caption = track)
-                }
-                if (_now.value?.video?.id != n.video.id || _remote.value) return@launch
-                val pos = player.currentPosition
-                val wasPlaying = player.playWhenReady
-                player.setMediaSource(resolved.source, pos)
-                applyCaptionSelection(track)
-                player.prepare()
-                player.playWhenReady = wasPlaying
-                scheduleSponsorMessages(_now.value?.segments.orEmpty())
-                _now.update { it?.copy(caption = track) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                _messages.tryEmit("Untertitel konnten nicht geladen werden")
-            }
-        }
+        applyCaptionSelection(track)
+        _now.update { it?.copy(caption = track) }
     }
 
     val hasNext: Boolean

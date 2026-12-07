@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.outlined.Audiotrack
 import androidx.compose.material.icons.outlined.ClosedCaptionOff
 import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.HighQuality
@@ -472,6 +473,15 @@ fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
                     }
                 }
             }
+            "audio" -> LazyColumn(Modifier.padding(bottom = 24.dp)) {
+                val selected = now.audioTrack ?: now.audioTracks.firstOrNull { it.original }?.id
+                items(now.audioTracks) { t ->
+                    SheetRow(icon = if (t.id == selected) Icons.Filled.Check else null, text = t.label) {
+                        PlayerController.setAudioTrack(t.id)
+                        onDismiss()
+                    }
+                }
+            }
             "speed" -> LazyColumn(Modifier.padding(bottom = 24.dp)) {
                 items(listOf(0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f)) { s ->
                     SheetRow(
@@ -508,6 +518,12 @@ fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
                 ) { if (!now.isLive || now.video.isTwitch) page = "quality" }
                 if (now.captions.isNotEmpty()) {
                     SheetRow(Icons.Outlined.ClosedCaptionOff, "Untertitel", detail = now.caption?.label ?: "Aus") { page = "captions" }
+                }
+                if (now.audioTracks.size > 1) {
+                    val current = now.audioTracks.firstOrNull { it.id == now.audioTrack }
+                        ?: now.audioTracks.firstOrNull { it.original }
+                        ?: now.audioTracks.first()
+                    SheetRow(Icons.Outlined.Audiotrack, "Tonspur", detail = current.label) { page = "audio" }
                 }
                 SheetRow(Icons.Outlined.Speed, "Wiedergabegeschwindigkeit", detail = if (speed == 1f) "Normal" else "${speed}×".replace('.', ',')) {
                     page = "speed"

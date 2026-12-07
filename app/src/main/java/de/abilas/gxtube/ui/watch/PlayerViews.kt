@@ -88,7 +88,13 @@ fun CaptionOverlay(modifier: Modifier = Modifier) {
     val player = PlayerController.player
     var lines by remember { mutableStateOf<List<String>>(emptyList()) }
     DisposableEffect(player) {
-        fun read(group: CueGroup) = group.cues.mapNotNull { it.text?.toString()?.trim() }.filter { it.isNotEmpty() }
+        // Zeile für Zeile; unsichtbare Leerzeichen und doppelte Zeilen weg (gestaltete Untertitel von YouTube
+        // enthalten in TTML jede Zeile zweimal – für den Schatten – und viele Zero-Width-Spaces)
+        fun read(group: CueGroup) = group.cues
+            .flatMap { it.text?.toString().orEmpty().split('\n') }
+            .map { it.replace("\u200B", "").replace(Regex("\\s+"), " ").trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
         val listener = object : Player.Listener {
             override fun onCues(cueGroup: CueGroup) {
                 lines = read(cueGroup)
