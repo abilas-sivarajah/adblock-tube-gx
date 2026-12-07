@@ -3,6 +3,7 @@ package de.abilas.gxtube.ui.watch
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
@@ -34,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -43,6 +45,8 @@ import androidx.compose.ui.Modifier
 import de.abilas.gxtube.ui.twitch.TwitchAdOverlay
 import de.abilas.gxtube.ui.twitch.TwitchWatchDetails
 import de.abilas.gxtube.ui.twitch.ChatPanel
+import de.abilas.gxtube.ui.twitch.ChatOverlayLayer
+import de.abilas.gxtube.ui.twitch.ChatLayoutToggle
 import de.abilas.gxtube.ui.twitch.ChatReplayPanel
 import de.abilas.gxtube.data.Library
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -132,6 +136,19 @@ fun WatchOverlay(inPip: Boolean, fullscreen: Boolean) {
             val sideChat = chatLogin != null && n.video.isTwitch && (n.isLive || replayVod != null) && !remote && maxWidth > maxHeight &&
                 lib.settings.twitchChat && lib.settings.twitchLandscapeChat
             val chatWidth = minOf(360.dp, maxWidth * 0.36f)
+            val overlayChat = sideChat && lib.settings.twitchChatOverlay
+            val overlayWidth = minOf(340.dp, maxWidth * 0.34f)
+            // Chat über dem Video: frei für die Leisten, solange sie zu sehen sind – sonst volle Höhe
+            var controlsShown by remember { mutableStateOf(true) }
+            val overlayTop by animateDpAsState(if (controlsShown) 56.dp else 8.dp, label = "chatOben")
+            val overlayBottom by animateDpAsState(if (controlsShown) 64.dp else 8.dp, label = "chatUnten")
+            // Chat neben dem Video oder halbtransparent darüber (Knopf im Chat-Kopf schaltet um)
+            val chat: @Composable (Modifier) -> Unit = { m ->
+                val close = { Library.updateSettings { it.copy(twitchLandscapeChat = false) } }
+                val layout = ChatLayoutToggle(overlayChat) { Library.updateSettings { it.copy(twitchChatOverlay = !overlayChat) } }
+                if (replayVod != null) ChatReplayPanel(replayVod, chatLogin!!, n.twitch?.userId, m, onClose = close, layout = layout)
+                else ChatPanel(chatLogin!!, m, onClose = close, layout = layout)
+            }
             Row(Modifier.fillMaxSize()) {
                 Box(
                     Modifier
@@ -144,20 +161,28 @@ fun WatchOverlay(inPip: Boolean, fullscreen: Boolean) {
                         fullscreen = true,
                         onMinimize = { PlayerController.requestFullscreen(false) },
                         onFullscreen = { PlayerController.requestFullscreen(it) },
+                        onVisibleChange = { controlsShown = it },
                     )
+                    if (overlayChat) {
+                        // Über dem Bild, aber frei für die Leisten oben und unten
+                        ChatOverlayLayer(
+                            Modifier
+                                .align(Alignment.CenterEnd)
+                                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.End))
+                                .padding(top = overlayTop, bottom = overlayBottom, end = 8.dp)
+                                .width(overlayWidth)
+                                .fillMaxHeight(),
+                        ) { chat(Modifier.fillMaxSize()) }
+                    }
                 }
-                if (sideChat) {
+                if (sideChat && !overlayChat) {
                     Box(
                         Modifier
                             .width(chatWidth)
                             .fillMaxHeight()
                             .background(Yt.colors.background)
                             .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.End)),
-                    ) {
-                        val close = { Library.updateSettings { it.copy(twitchLandscapeChat = false) } }
-                        if (replayVod != null) ChatReplayPanel(replayVod, chatLogin, n.twitch?.userId, Modifier.fillMaxSize(), onClose = close)
-                        else ChatPanel(chatLogin, Modifier.fillMaxSize(), onClose = close)
-                    }
+                    ) { chat(Modifier.fillMaxSize()) }
                 }
             }
         }

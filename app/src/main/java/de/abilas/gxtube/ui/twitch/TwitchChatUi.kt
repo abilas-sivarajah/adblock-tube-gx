@@ -2,9 +2,11 @@ package de.abilas.gxtube.ui.twitch
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.res.Configuration
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -27,7 +29,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -48,9 +52,12 @@ import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Timer
+import androidx.compose.material.icons.outlined.ViewSidebar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -59,9 +66,11 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -73,6 +82,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -118,13 +128,16 @@ import de.abilas.gxtube.twitch.TwitchChat
 import de.abilas.gxtube.ui.LocalNav
 import de.abilas.gxtube.ui.components.Avatar
 import de.abilas.gxtube.ui.openLink
+import de.abilas.gxtube.ui.theme.LocalYt
 import de.abilas.gxtube.ui.theme.Yt
+import de.abilas.gxtube.ui.theme.YtPalette
 import de.abilas.gxtube.ui.watch.SheetRow
 import de.abilas.gxtube.util.Fmt
-import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 // ------------------------------------------------------------ Farben und Abzeichen
 
@@ -237,7 +250,7 @@ private fun TextFieldValue.insertAtCursor(s: String): TextFieldValue {
  * [onClose]: im Querformat neben dem Video – oben ein Schließen-Knopf.
  */
 @Composable
-fun ChatPanel(login: String, modifier: Modifier = Modifier, onClose: (() -> Unit)? = null) {
+fun ChatPanel(login: String, modifier: Modifier = Modifier, onClose: (() -> Unit)? = null, layout: ChatLayoutToggle? = null) {
     val nav = LocalNav.current
     val messages by TwitchChat.messages.collectAsStateWithLifecycle()
     val state by TwitchChat.state.collectAsStateWithLifecycle()
@@ -265,6 +278,7 @@ fun ChatPanel(login: String, modifier: Modifier = Modifier, onClose: (() -> Unit
     var input by remember { mutableStateOf(TextFieldValue("")) }
     var replyTo by remember { mutableStateOf<ChatMessage?>(null) }
     var picker by remember { mutableStateOf(false) }
+    var pickerSearch by remember { mutableStateOf(false) }
     var sheet by remember { mutableStateOf<Pair<String, ChatMessage?>?>(null) } // Login, angetippte Nachricht
     val fieldInteraction = remember { MutableInteractionSource() }
     val focused by fieldInteraction.collectIsFocusedAsState()
@@ -308,9 +322,17 @@ fun ChatPanel(login: String, modifier: Modifier = Modifier, onClose: (() -> Unit
     val suggestions = remember(input, me, emotes) { if (canSend) suggestionsFor(input, me, emotes.all) else emptyList() }
 
     Column(modifier.fillMaxWidth()) {
-        ChatHeader(state, canSend, room, onClose)
-        // Raid, Vorhersage, Umfrage, angepinnte Nachricht
-        ChannelEventBanners()
+        // Beim Suchen nach Emotes zählt jeder Platz über der Tastatur
+        if (!(picker && pickerSearch)) ChatHeader(state, canSend, room, onClose, layout)
+        // Raid, Vorhersage, Umfrage, angepinnte Nachricht (im Querformat flacher; weicht beim Schreiben)
+        ChannelEventBanners(
+            maxHeight = when {
+                layout?.overlay == true -> 112.dp
+                orientation == Configuration.ORIENTATION_LANDSCAPE -> 130.dp
+                else -> 240.dp
+            },
+            visible = !focused && !picker,
+        )
         Box(Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 6.dp)) {
                 items(messages, key = { it.id }) { m ->
@@ -342,7 +364,7 @@ fun ChatPanel(login: String, modifier: Modifier = Modifier, onClose: (() -> Unit
             }
         }
         if (canSend) {
-            Column(Modifier.fillMaxWidth().then(if (focused) Modifier.imePadding() else Modifier)) {
+            Column(Modifier.fillMaxWidth().then(if (focused || (picker && pickerSearch)) Modifier.imePadding() else Modifier)) {
                 if (suggestions.isNotEmpty()) {
                     SuggestionList(suggestions) { s ->
                         input = input.replaceWord(s.insert)
@@ -434,13 +456,13 @@ fun ChatPanel(login: String, modifier: Modifier = Modifier, onClose: (() -> Unit
                     }
                 }
                 if (picker && !focused) {
-                    EmotePicker(emotes.channel, emotes.twitch, emotes.global) { name ->
+                    EmotePicker(emotes.channel, emotes.twitch, emotes.global, onSearchFocus = { pickerSearch = it }) { name ->
                         RecentEmotes.used(name)
                         input = input.insertAtCursor(name)
                     }
                 }
             }
-        } else if (state == TwitchChat.State.OPEN) {
+        } else if (state == TwitchChat.State.OPEN && layout?.overlay != true) {
             Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
                 Text(
                     if (account?.expired == true) "Twitch-Anmeldung abgelaufen – neu anmelden zum Schreiben" else "Zum Schreiben bei Twitch anmelden",
@@ -483,7 +505,7 @@ fun ChatPanel(login: String, modifier: Modifier = Modifier, onClose: (() -> Unit
 }
 
 @Composable
-private fun ChatHeader(state: TwitchChat.State, canSend: Boolean, room: ChatRoom, onClose: (() -> Unit)?) {
+private fun ChatHeader(state: TwitchChat.State, canSend: Boolean, room: ChatRoom, onClose: (() -> Unit)?, layout: ChatLayoutToggle?) {
     Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = if (onClose != null) 0.dp else 12.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Text("Stream-Chat", color = Yt.colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
         Spacer(Modifier.width(8.dp))
@@ -514,9 +536,50 @@ private fun ChatHeader(state: TwitchChat.State, canSend: Boolean, room: ChatRoom
                 )
             }
         }
+        layout?.let { ChatLayoutButton(it) }
         if (onClose != null) {
             IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Chat ausblenden", tint = Yt.colors.text) }
         }
+    }
+}
+
+/** Im Vollbild: Chat neben dem Video oder halbtransparent darüber. */
+class ChatLayoutToggle(val overlay: Boolean, val onToggle: () -> Unit)
+
+@Composable
+private fun ChatLayoutButton(t: ChatLayoutToggle) {
+    IconButton(onClick = t.onToggle) {
+        Icon(
+            if (t.overlay) Icons.Outlined.ViewSidebar else Icons.Outlined.Layers,
+            if (t.overlay) "Chat neben das Video" else "Chat über das Video legen",
+            tint = Yt.colors.text,
+        )
+    }
+}
+
+/** Farben für den Chat über dem Video: heller Text auf abgedunkeltem, durchscheinendem Grund. */
+private val OverlayPalette = YtPalette(
+    background = Color.Transparent,
+    text = Color(0xFFF7F7F7),
+    textSecondary = Color(0xFFD0D0D0),
+    chip = Color.White.copy(alpha = 0.16f),
+    chipSelected = Color(0xFFF1F1F1),
+    chipSelectedText = Color(0xFF0F0F0F),
+    divider = Color.White.copy(alpha = 0.22f),
+    card = Color(0xE6181818),
+    link = Color(0xFF8AC7FF),
+    isDark = true,
+)
+
+/** Chat als halbtransparente Ebene über dem Video (Vollbild). */
+@Composable
+fun ChatOverlayLayer(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    CompositionLocalProvider(LocalYt provides OverlayPalette) {
+        Box(
+            modifier
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color.Black.copy(alpha = 0.52f)),
+        ) { content() }
     }
 }
 
@@ -573,48 +636,189 @@ private fun SuggestionList(list: List<Suggestion>, onPick: (Suggestion) -> Unit)
     }
 }
 
+/** Emotes für die Auswahl: Name → Bild, gefiltert nach der Suche (Wortanfang zuerst, dann kürzere Namen). */
+internal fun searchEmotes(all: Map<String, String>, query: String, limit: Int = 300): List<Pair<String, String>> {
+    val q = query.trim()
+    if (q.isEmpty()) return emptyList()
+    return all.entries.asSequence()
+        .filter { it.key.contains(q, ignoreCase = true) }
+        .sortedWith(
+            compareBy<Map.Entry<String, String>>(
+                { if (it.key.equals(q, ignoreCase = true)) 0 else if (it.key.startsWith(q, ignoreCase = true)) 1 else 2 },
+                { it.key.length },
+                { it.key.lowercase() },
+            ),
+        )
+        .take(limit)
+        .map { it.key to it.value }
+        .toList()
+}
+
+/**
+ * Emote-Auswahl wie auf twitch.tv: Suche oben, Reiter (Zuletzt, Kanal, Twitch, Global) springen zum
+ * Abschnitt und folgen beim Scrollen mit.
+ */
 @Composable
-private fun EmotePicker(channel: Map<String, String>, twitch: Map<String, String>, global: Map<String, String>, onPick: (String) -> Unit) {
+private fun EmotePicker(
+    channel: Map<String, String>,
+    twitch: Map<String, String>,
+    global: Map<String, String>,
+    onSearchFocus: (Boolean) -> Unit,
+    onPick: (String) -> Unit,
+) {
     val all = remember(channel, twitch, global) { twitch + global + channel }
     val recent = RecentEmotes.names.mapNotNull { n -> all[n]?.let { n to it } }
-    val sections = listOf(
-        "Zuletzt benutzt" to recent,
-        "Kanal (7TV, BTTV, FFZ)" to channel.entries.map { it.key to it.value }.sortedBy { it.first.lowercase() },
-        "Twitch" to twitch.entries.map { it.key to it.value },
-        "Global (7TV, BTTV, FFZ)" to global.entries.map { it.key to it.value }.sortedBy { it.first.lowercase() },
-    ).filter { it.second.isNotEmpty() }
-    HorizontalDivider(color = Yt.colors.divider)
-    if (sections.isEmpty()) {
-        Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
-            Text("Emotes werden geladen …", color = Yt.colors.textSecondary, fontSize = 13.sp)
-        }
-        return
+    data class Section(val tab: String, val title: String, val list: List<Pair<String, String>>)
+    val sections = remember(all, recent) {
+        listOf(
+            Section("Zuletzt", "Zuletzt benutzt", recent),
+            Section("Kanal", "Kanal (7TV, BTTV, FFZ)", channel.entries.map { it.key to it.value }.sortedBy { it.first.lowercase() }),
+            Section("Twitch", "Twitch", twitch.entries.map { it.key to it.value }),
+            Section("Global", "Global (7TV, BTTV, FFZ)", global.entries.map { it.key to it.value }.sortedBy { it.first.lowercase() }),
+        ).filter { it.list.isNotEmpty() }
     }
-    LazyVerticalGrid(
-        columns = GridCells.Adaptive(46.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(250.dp)
-            .background(Yt.colors.card),
-        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-    ) {
-        for ((title, list) in sections) {
-            item(span = { GridItemSpan(maxLineSpan) }, key = "h-$title") {
-                Text(title, color = Yt.colors.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp, top = 8.dp, bottom = 4.dp))
+    var query by remember { mutableStateOf("") }
+    var searchFocused by remember { mutableStateOf(false) }
+    val found = remember(all, query) { searchEmotes(all, query) }
+    val grid = rememberLazyGridState()
+    val scope = rememberCoroutineScope()
+    // Wo jeder Abschnitt im Raster anfängt (Überschrift + Emotes)
+    val starts = remember(sections) {
+        var i = 0
+        sections.map { sec -> i.also { i += 1 + sec.list.size } }
+    }
+    val scrolled by remember(starts) { derivedStateOf { starts.indexOfLast { it <= grid.firstVisibleItemIndex }.coerceAtLeast(0) } }
+    // Angetippter Reiter bleibt markiert (der letzte Abschnitt kommt oft nicht ganz nach oben), bis man selbst scrollt
+    var tapped by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(grid) {
+        grid.interactionSource.interactions.collect { if (it is DragInteraction.Start) tapped = null }
+    }
+    val current = tapped ?: scrolled
+    DisposableEffect(Unit) { onDispose { onSearchFocus(false) } }
+
+    Column(Modifier.fillMaxWidth().background(Yt.colors.card)) {
+        HorizontalDivider(color = Yt.colors.divider)
+        // Suche
+        Row(
+            Modifier
+                .padding(start = 8.dp, end = 8.dp, top = 8.dp)
+                .fillMaxWidth()
+                .height(38.dp)
+                .clip(RoundedCornerShape(19.dp))
+                .background(Yt.colors.chip)
+                .padding(start = 12.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Outlined.Search, null, tint = Yt.colors.textSecondary, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                if (query.isEmpty()) Text("Emotes suchen", color = Yt.colors.textSecondary, fontSize = 14.sp)
+                BasicTextField(
+                    value = query,
+                    onValueChange = { query = it.take(40) },
+                    singleLine = true,
+                    textStyle = TextStyle(color = Yt.colors.text, fontSize = 14.sp),
+                    cursorBrush = SolidColor(Yt.colors.text),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged {
+                            searchFocused = it.isFocused
+                            onSearchFocus(it.isFocused)
+                        },
+                )
             }
-            items(list, key = { "$title-${it.first}" }) { (name, url) ->
-                Box(
-                    Modifier
-                        .size(46.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { onPick(name) }
-                        .padding(7.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    AsyncImage(model = url, contentDescription = name, modifier = Modifier.fillMaxSize())
+            if (query.isNotEmpty()) {
+                IconButton(onClick = { query = "" }, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Filled.Close, "Suche leeren", tint = Yt.colors.textSecondary, modifier = Modifier.size(16.dp))
                 }
             }
         }
+        // Reiter
+        if (query.isBlank() && sections.size > 1) {
+            LazyRow(
+                Modifier.fillMaxWidth().padding(top = 6.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                itemsIndexed(sections, key = { _, sec -> sec.tab }) { i, sec ->
+                    val selected = i == current
+                    Text(
+                        sec.tab,
+                        color = if (selected) Yt.colors.chipSelectedText else Yt.colors.text,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) Yt.colors.chipSelected else Yt.colors.chip)
+                            .clickable {
+                                tapped = i
+                                scope.launch { grid.animateScrollToItem(starts[i]) }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
+                }
+            }
+        }
+        val height = 230.dp
+        when {
+            searchFocused && sections.isNotEmpty() -> {
+                // Tastatur offen: Treffer als eine Zeile direkt darüber
+                val row = if (query.isBlank()) sections.flatMap { it.list }.distinctBy { it.first }.take(80) else found
+                if (row.isEmpty()) {
+                    Box(Modifier.fillMaxWidth().height(50.dp), contentAlignment = Alignment.Center) {
+                        Text("Keine Emotes für „${query.trim()}“", color = Yt.colors.textSecondary, fontSize = 13.sp)
+                    }
+                } else {
+                    LazyRow(
+                        Modifier.fillMaxWidth().height(50.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        items(row, key = { "r-${it.first}" }) { (name, url) -> EmoteCell(name, url, onPick) }
+                    }
+                }
+            }
+            sections.isEmpty() -> Box(Modifier.fillMaxWidth().height(height), contentAlignment = Alignment.Center) {
+                Text("Emotes werden geladen …", color = Yt.colors.textSecondary, fontSize = 13.sp)
+            }
+            query.isNotBlank() && found.isEmpty() -> Box(Modifier.fillMaxWidth().height(height), contentAlignment = Alignment.Center) {
+                Text("Keine Emotes für „${query.trim()}“", color = Yt.colors.textSecondary, fontSize = 13.sp)
+            }
+            query.isNotBlank() -> LazyVerticalGrid(
+                columns = GridCells.Adaptive(46.dp),
+                modifier = Modifier.fillMaxWidth().height(height),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+            ) {
+                items(found, key = { "s-${it.first}" }) { (name, url) -> EmoteCell(name, url, onPick) }
+            }
+            else -> LazyVerticalGrid(
+                columns = GridCells.Adaptive(46.dp),
+                state = grid,
+                modifier = Modifier.fillMaxWidth().height(height),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+            ) {
+                for (sec in sections) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "h-${sec.tab}") {
+                        Text(sec.title, color = Yt.colors.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp, top = 8.dp, bottom = 4.dp))
+                    }
+                    items(sec.list, key = { "${sec.tab}-${it.first}" }) { (name, url) -> EmoteCell(name, url, onPick) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmoteCell(name: String, url: String, onPick: (String) -> Unit) {
+    Box(
+        Modifier
+            .size(46.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable { onPick(name) }
+            .padding(7.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        AsyncImage(model = url, contentDescription = name, modifier = Modifier.fillMaxSize())
     }
 }
 
@@ -901,7 +1105,7 @@ private fun ChatUserSheet(
  * [roomId]: Kanal-Nummer für die 7TV/BTTV/FFZ-Emotes.
  */
 @Composable
-fun ChatReplayPanel(vod: String, channel: String, roomId: String?, modifier: Modifier = Modifier, onClose: (() -> Unit)? = null) {
+fun ChatReplayPanel(vod: String, channel: String, roomId: String?, modifier: Modifier = Modifier, onClose: (() -> Unit)? = null, layout: ChatLayoutToggle? = null) {
     val lib by Library.data.collectAsStateWithLifecycle()
     val ps = de.abilas.gxtube.ui.watch.rememberPlayerState()
     val listState = rememberLazyListState()
@@ -980,6 +1184,7 @@ fun ChatReplayPanel(vod: String, channel: String, roomId: String?, modifier: Mod
             Text("Chat-Wiedergabe", color = Yt.colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
             Spacer(Modifier.width(8.dp))
             Text(if (loading) "lädt …" else "läuft mit dem Video", color = Yt.colors.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+            layout?.let { ChatLayoutButton(it) }
             if (onClose != null) IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Chat ausblenden", tint = Yt.colors.text) }
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {

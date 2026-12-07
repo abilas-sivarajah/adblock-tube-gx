@@ -167,6 +167,9 @@ fun SettingsScreen() {
                 SwitchRow("Chat im Querformat", "Den Chat im Vollbild rechts neben dem Video zeigen (auch über den Chat-Knopf im Player)", s.twitchLandscapeChat) {
                     Library.updateSettings { st -> st.copy(twitchLandscapeChat = it) }
                 }
+                SwitchRow("Chat über dem Video", "Im Querformat halbtransparent über das Bild legen, statt das Video schmaler zu machen", s.twitchChatOverlay) {
+                    Library.updateSettings { st -> st.copy(twitchChatOverlay = it) }
+                }
             }
             item {
                 SwitchRow("Letzte Chat-Nachrichten laden", "Beim Öffnen die Nachrichten der letzten Minuten zeigen (über recent-messages.robotty.de)", s.twitchChatHistory) {

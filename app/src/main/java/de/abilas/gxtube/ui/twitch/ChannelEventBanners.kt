@@ -77,7 +77,7 @@ private val PredictPink = Color(0xFFF5009B)
  * Kanals, der gerade läuft. Jede Karte lässt sich zuklappen bzw. ausblenden.
  */
 @Composable
-fun ChannelEventBanners(modifier: Modifier = Modifier, maxHeight: Dp = 240.dp) {
+fun ChannelEventBanners(modifier: Modifier = Modifier, maxHeight: Dp = 240.dp, visible: Boolean = true) {
     val s by TwitchEvents.state.collectAsStateWithLifecycle()
     val raid = s.raid?.takeIf { it.login != null && it.id !in s.hidden }
     val prediction = s.prediction?.takeIf { it.id !in s.hidden }
@@ -95,7 +95,7 @@ fun ChannelEventBanners(modifier: Modifier = Modifier, maxHeight: Dp = 240.dp) {
         }
     }
 
-    AnimatedVisibility(any, modifier, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+    AnimatedVisibility(any && visible, modifier, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
         Column(
             Modifier
                 .fillMaxWidth()
@@ -138,10 +138,14 @@ private fun CardHeader(icon: ImageVector, accent: Color, label: String, status: 
         Icon(icon, null, tint = accent, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(6.dp))
         Text(label, color = Yt.colors.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-        if (status != null) {
-            Text("  ·  $status", color = Yt.colors.textSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-        }
-        Spacer(Modifier.weight(1f))
+        Text(
+            if (status != null) "  ·  $status" else "",
+            color = Yt.colors.textSecondary,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
         if (onToggle != null && expanded != null) {
             SmallIcon(if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, if (expanded) "Zuklappen" else "Aufklappen", onToggle)
         }

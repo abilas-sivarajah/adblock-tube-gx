@@ -76,6 +76,8 @@ data class Settings(
     val twitchChat: Boolean = true,
     /** Chat im Querformat neben dem Video zeigen (wie in der Twitch-App) */
     val twitchLandscapeChat: Boolean = false,
+    /** Im Querformat den Chat halbtransparent über das Video legen statt daneben */
+    val twitchChatOverlay: Boolean = false,
     /** Beim Betreten die letzten Chat-Nachrichten laden (recent-messages.robotty.de) */
     val twitchChatHistory: Boolean = true,
     /** Uhrzeit vor Chat-Nachrichten */

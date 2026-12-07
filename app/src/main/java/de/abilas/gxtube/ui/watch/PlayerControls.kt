@@ -135,11 +135,14 @@ fun PlayerControls(
     modifier: Modifier = Modifier,
     /** Kapitelliste öffnen (Hochformat: als Ebene unter dem Video); null = hier über dem Video */
     onChapters: (() -> Unit)? = null,
+    /** Leisten ein-/ausgeblendet (z. B. damit der Chat über dem Video Platz macht) */
+    onVisibleChange: ((Boolean) -> Unit)? = null,
 ) {
     val ps = rememberPlayerState()
     val remote by PlayerController.remote.collectAsStateWithLifecycle()
     val remoteState by Cast.state.collectAsStateWithLifecycle()
     var visible by remember { mutableStateOf(true) }
+    LaunchedEffect(visible) { onVisibleChange?.invoke(visible) }
     var interaction by remember { mutableIntStateOf(0) }
     var scrub by remember { mutableStateOf<Long?>(null) }
     var seekFeedback by remember { mutableStateOf<Pair<Int, Int>?>(null) } // Richtung, Zähler
