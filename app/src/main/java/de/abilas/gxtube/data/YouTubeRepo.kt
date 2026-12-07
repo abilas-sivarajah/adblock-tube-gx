@@ -223,6 +223,63 @@ object YouTubeRepo {
         }
     }
 
+    /** Direkte Anfrage an YouTubes interne Schnittstelle (für das, was NewPipe nicht ausliest). */
+    private fun innertube(
+        endpoint: String,
+        build: (JsonBuilder<com.grack.nanojson.JsonObject>) -> JsonBuilder<com.grack.nanojson.JsonObject>,
+    ): com.grack.nanojson.JsonObject {
+        val loc = NewPipe.getPreferredLocalization()
+        val body = build(YoutubeParsingHelper.prepareDesktopJsonBuilder(loc, NewPipe.getPreferredContentCountry())).done()
+        return YoutubeParsingHelper.getJsonPostResponse(endpoint, JsonWriter.string(body).toByteArray(Charsets.UTF_8), loc)
+    }
+
+    /** Wie NewPipe die Tabs eines Kanals anfragt. */
+    private val TAB_PARAMS = mapOf(
+        ChannelTabs.VIDEOS to "EgZ2aWRlb3PyBgQKAjoA",
+        ChannelTabs.SHORTS to "EgZzaG9ydHPyBgUKA5oBAA%3D%3D",
+        ChannelTabs.LIVESTREAMS to "EgdzdHJlYW1z8gYECgJ6AA%3D%3D",
+    )
+
+    /** Ob YouTube für diesen Kanal-Tab eine Sortierung anbietet (Videos, Shorts, Live). */
+    fun sortable(tabKey: String): Boolean = tabKey in TAB_PARAMS
+
+    /**
+     * Kopfzeile (@Name, Zahl der Videos) und Sortier-Chips eines Kanal-Tabs ("Neueste", "Beliebt", "Älteste") –
+     * eine Anfrage. Tabs ohne Sortierung (Playlists …) liefern nur die Kopfzeile.
+     */
+    suspend fun channelExtras(channelUrl: String, tabKey: String?): Pair<ChannelMeta, List<ChannelSort>> = io {
+        // "@name" → Kanal-ID (browse kennt nur UC…)
+        val id = org.schabi.newpipe.extractor.services.youtube.YoutubeChannelHelper
+            .resolveChannelId(service.channelLHFactory.fromUrl(resolveChannelUrl(channelUrl)).id)
+        val json = innertube("browse") { b ->
+            b.value("browseId", id).also { if (tabKey != null) TAB_PARAMS[tabKey]?.let { p -> it.value("params", p) } }
+        }
+        ChannelParse.meta(json) to (if (tabKey in TAB_PARAMS) ChannelParse.sorts(json) else emptyList())
+    }
+
+    /** Ein Kanal-Tab in der Sortierung eines Chips (aus [channelExtras]). */
+    suspend fun channelTabSorted(tab: ChannelTab, ref: ChannelRef, token: String): Paged<ListEntry> = io {
+        // Dieselbe Sprache wie NewPipes Tab-Seiten – sonst liest es "23 Mio. Aufrufe" als 23
+        val ex = service.getChannelTabExtractor(tab.handler)
+        val body = JsonWriter.string(
+            YoutubeParsingHelper.prepareDesktopJsonBuilder(ex.extractorLocalization, ex.extractorContentCountry)
+                .value("continuation", token).done(),
+        ).toByteArray(Charsets.UTF_8)
+        // Wie NewPipes eigene Folgeseiten: Name und Adresse des Kanals für die Videos darin
+        val ids = listOf(ref.name, ref.url, if (ref.verified) "VERIFIED" else "UNVERIFIED")
+        val first = Page("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false", null, ids, null, body)
+        val fetch = { page: Page ->
+            Http.reloadAsAppend.set(true)
+            try {
+                ChannelTabInfo.getMoreItems(service, tab.handler, page)
+            } finally {
+                Http.reloadAsAppend.remove()
+            }
+        }
+        val p = fetch(first)
+        paged(p.items, p.nextPage, { it.toEntry() }, fetch)
+    }
+
     /** Echte Kanal-Adressen (Kanal-ID, @Name, /c/, /user/) – im Gegensatz zu Video-Adressen. */
     private val CHANNEL_URL = Regex("youtube\\.com/(channel/UC|@|c/|user/)")
 
@@ -304,17 +361,9 @@ object YouTubeRepo {
      */
     suspend fun newestComments(videoUrl: String): Paged<Comment>? = io {
         val id = videoIdOf(videoUrl) ?: return@io null
-        val loc = NewPipe.getPreferredLocalization()
-        val country = NewPipe.getPreferredContentCountry()
-        fun next(build: (JsonBuilder<com.grack.nanojson.JsonObject>) -> JsonBuilder<com.grack.nanojson.JsonObject>) =
-            YoutubeParsingHelper.getJsonPostResponse(
-                "next",
-                JsonWriter.string(build(YoutubeParsingHelper.prepareDesktopJsonBuilder(loc, country)).done()).toByteArray(Charsets.UTF_8),
-                loc,
-            )
-        val watch = next { it.value("videoId", id).value("contentCheckOk", true).value("racyCheckOk", true) }
+        val watch = innertube("next") { it.value("videoId", id).value("contentCheckOk", true).value("racyCheckOk", true) }
         val initial = CommentSort.initialToken(watch) ?: return@io null
-        val first = next { it.value("continuation", initial) }
+        val first = innertube("next") { it.value("continuation", initial) }
         val newest = CommentSort.newestToken(first) ?: return@io null
         val url = "https://www.youtube.com/watch?v=$id"
         val fetch = { page: Page -> CommentsInfo.getMoreItems(service, url, page) }

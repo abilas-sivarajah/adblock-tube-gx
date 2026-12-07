@@ -132,6 +132,31 @@ class OnlineSmokeTest {
     }
 
     @Test
+    fun channelSortAndHandle() = runBlocking {
+        val url = "https://www.youtube.com/@LinusTechTips"
+        report("Kanal") {
+            val page = runBlocking { YouTubeRepo.channel(url) }
+            val tab = page.tabs.first { it.key == "videos" }
+            val info = org.schabi.newpipe.extractor.channel.tabs.ChannelTabInfo.getInfo(YouTubeRepo.service, tab.handler)
+            val (meta, sorts) = runBlocking { YouTubeRepo.channelExtras(url, "videos") }
+            val sorted = sorts.getOrNull(1)?.let { s -> runBlocking { YouTubeRepo.channelTabSorted(tab, page.ref, s.token) } }
+            val first = sorted?.items?.firstOrNull() as? de.abilas.gxtube.data.ListEntry.Video
+            val plain = info.relatedItems.take(3).joinToString { (it as? org.schabi.newpipe.extractor.stream.StreamInfoItem)?.let { s -> "${s.viewCount}/${s.textualUploadDate}" }.orEmpty() }
+            "unsortiert Aufrufe [$plain]; Folgeseite-IDs ${info.nextPage?.ids}; Kopf $meta; Chips ${sorts.map { it.label + (if (it.selected) "*" else "") }}; " +
+                "nach '${sorts.getOrNull(1)?.label}': ${sorted?.items?.size} Einträge, erstes ${first?.video?.title} (${first?.video?.viewCount} Aufrufe, Kanal ${first?.video?.channelName}), weitere: ${sorted?.loadMore != null}"
+        }
+        report("Kanal-Shorts sortiert") {
+            val page = runBlocking { YouTubeRepo.channel(url) }
+            val tab = page.tabs.first { it.key == "shorts" }
+            val (_, sorts) = runBlocking { YouTubeRepo.channelExtras(page.ref.url, "shorts") }
+            val sorted = sorts.getOrNull(1)?.let { s -> runBlocking { YouTubeRepo.channelTabSorted(tab, page.ref, s.token) } }
+            val first = sorted?.items?.firstOrNull() as? de.abilas.gxtube.data.ListEntry.Video
+            "Chips ${sorts.map { it.label + (if (it.selected) "*" else "") }}; nach '${sorts.getOrNull(1)?.label}': ${sorted?.items?.size} Einträge, " +
+                "erstes ${first?.video?.title} (${first?.video?.viewCount} Aufrufe), weitere: ${sorted?.loadMore != null}"
+        }
+    }
+
+    @Test
     fun commentsNewestFirst() = runBlocking {
         val url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
         report("Kommentare Top") {
