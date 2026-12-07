@@ -66,6 +66,19 @@
                 <data android:host="youtu.be" />
             </intent-filter>
 
+            <!-- Twitch-Links (Kanäle, VODs, Clips) direkt in GX Tube öffnen -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+                <data android:host="twitch.tv" />
+                <data android:host="www.twitch.tv" />
+                <data android:host="m.twitch.tv" />
+                <data android:host="clips.twitch.tv" />
+            </intent-filter>
+
             <!-- "Teilen" aus der YouTube-App oder dem Browser -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

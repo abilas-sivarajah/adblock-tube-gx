@@ -1,5 +1,11 @@
 package de.abilas.gxtube.ui.twitch
 
+import de.abilas.gxtube.ui.components.videoCardPlaceholders
+import de.abilas.gxtube.ui.components.fullWidthItem
+import de.abilas.gxtube.ui.components.AdaptiveVideoGrid
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,7 +28,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -84,7 +89,6 @@ import coil3.compose.AsyncImage
 import de.abilas.gxtube.R
 import de.abilas.gxtube.data.Library
 import de.abilas.gxtube.data.VideoItem
-import de.abilas.gxtube.twitch.ClipPeriod
 import de.abilas.gxtube.twitch.TwitchAccount
 import de.abilas.gxtube.twitch.TwitchApi
 import de.abilas.gxtube.twitch.TwitchChannel
@@ -431,7 +435,7 @@ class TwitchHomeViewModel : ViewModel() {
 @Composable
 fun TwitchHomeScreen(vm: TwitchHomeViewModel = viewModel()) {
     val nav = LocalNav.current
-    val listState = rememberLazyListState()
+    val listState = rememberLazyGridState()
     val lib by Library.data.collectAsStateWithLifecycle()
     // Gefolgte aus dem Konto kommen nach dem Anmelden dazu
     LaunchedEffect(lib.twitchFollows.size) { if (lib.twitchFollows.isNotEmpty()) vm.refreshFollowed() }
@@ -456,47 +460,47 @@ fun TwitchHomeScreen(vm: TwitchHomeViewModel = viewModel()) {
         },
     ) { padding ->
         PullToRefreshBox(isRefreshing = vm.streams.refreshing, onRefresh = { vm.load(pull = true) }, modifier = Modifier.fillMaxSize()) {
-            LazyColumn(
+            AdaptiveVideoGrid(
                 state = listState,
                 contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = 80.dp),
                 modifier = Modifier.fillMaxSize(),
-            ) {
+            ) { _ ->
                 if (favs.isNotEmpty()) {
                     val favLive = favs.mapNotNull { it.live }
-                    item(key = "fav-head") { FavoritesHeader(favLive.size, favs.size) }
+                    fullWidthItem(key = "fav-head") { FavoritesHeader(favLive.size, favs.size) }
                     items(favLive, key = { "fav-" + it.id }) { v -> VideoCard(v, onClick = { nav.openVideo(v) }) }
                     val offline = favs.filter { it.live == null }
-                    if (offline.isNotEmpty()) item(key = "fav-offline") {
+                    if (offline.isNotEmpty()) fullWidthItem(key = "fav-offline") {
                         LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             items(offline, key = { "favo-" + it.login }) { c -> FavoriteChip(c) { nav.openTwitchChannel(c.login) } }
                         }
                     }
-                    item(key = "fav-div") { HorizontalDivider(color = Yt.colors.divider, thickness = 4.dp) }
+                    fullWidthItem(key = "fav-div") { HorizontalDivider(color = Yt.colors.divider, thickness = 4.dp) }
                 }
                 // Favoriten stehen schon oben
                 val followedLive = vm.followedLive.filter { it.twitchLogin !in favLogins }
                 if (followedLive.isNotEmpty()) {
-                    item(key = "followed-head") { SectionHeader("Live – Kanäle, denen du folgst") }
+                    fullWidthItem(key = "followed-head") { SectionHeader("Live – Kanäle, denen du folgst") }
                     items(followedLive, key = { "f-" + it.id }) { v -> VideoCard(v, onClick = { nav.openVideo(v) }) }
-                    item(key = "followed-div") { HorizontalDivider(color = Yt.colors.divider, thickness = 4.dp) }
+                    fullWidthItem(key = "followed-div") { HorizontalDivider(color = Yt.colors.divider, thickness = 4.dp) }
                 }
                 if (vm.games.isNotEmpty()) {
-                    item(key = "games-head") { SectionHeader("Kategorien") }
-                    item(key = "games") { GameRow(vm.games) }
-                    item(key = "games-div") { Spacer(Modifier.height(12.dp)) }
+                    fullWidthItem(key = "games-head") { SectionHeader("Kategorien") }
+                    fullWidthItem(key = "games") { GameRow(vm.games) }
+                    fullWidthItem(key = "games-div") { Spacer(Modifier.height(12.dp)) }
                 }
                 val title = when (vm.language) {
                     "de" -> "Beliebt auf Deutsch"
                     "en" -> "Beliebt auf Englisch"
                     else -> "Beliebte Streams"
                 }
-                if (vm.streams.items.isNotEmpty()) item(key = "popular-head") { SectionHeader(title) }
+                if (vm.streams.items.isNotEmpty()) fullWidthItem(key = "popular-head") { SectionHeader(title) }
                 when {
-                    vm.streams.items.isEmpty() && vm.streams.loading -> item { LoadingBox(Modifier.padding(top = 80.dp)) }
-                    vm.streams.items.isEmpty() && vm.streams.error != null -> item { ErrorBox(vm.streams.error.orEmpty(), onRetry = { vm.load() }) }
+                    vm.streams.items.isEmpty() && vm.streams.loading -> videoCardPlaceholders()
+                    vm.streams.items.isEmpty() && vm.streams.error != null -> fullWidthItem { ErrorBox(vm.streams.error.orEmpty(), onRetry = { vm.load() }) }
                 }
                 items(vm.streams.items, key = { it.id }) { v -> VideoCard(v, onClick = { nav.openVideo(v) }) }
-                if (vm.streams.items.isNotEmpty() && vm.streams.loading && !vm.streams.refreshing) item { LoadingBox() }
+                if (vm.streams.items.isNotEmpty() && vm.streams.loading && !vm.streams.refreshing) fullWidthItem(key = "loading-more") { LoadingBox() }
             }
         }
     }
@@ -614,23 +618,23 @@ fun TwitchFollowingScreen(vm: TwitchFollowingViewModel = viewModel()) {
                 },
                 modifier = Modifier.fillMaxSize(),
             ) {
-                LazyColumn(contentPadding = PaddingValues(bottom = 80.dp), modifier = Modifier.fillMaxSize()) {
+                AdaptiveVideoGrid(state = rememberLazyGridState(), contentPadding = PaddingValues(bottom = 80.dp), modifier = Modifier.fillMaxSize()) { _ ->
                     if (favs.isNotEmpty()) {
                         val favLive = favs.mapNotNull { it.live }
-                        item(key = "fav-head") { FavoritesHeader(favLive.size, favs.size) }
+                        fullWidthItem(key = "fav-head") { FavoritesHeader(favLive.size, favs.size) }
                         items(favLive, key = { "fl-" + it.id }) { v -> VideoCard(v, onClick = { nav.openVideo(v) }) }
-                        items(favs.filter { it.live == null }, key = { "fo-" + it.login }) { c -> TwitchChannelRow(c) { nav.openTwitchChannel(c.login) } }
-                        if (shown.isNotEmpty()) item(key = "fav-div") { HorizontalDivider(color = Yt.colors.divider, thickness = 4.dp) }
+                        items(favs.filter { it.live == null }, key = { "fo-" + it.login }, span = { GridItemSpan(maxLineSpan) }) { c -> TwitchChannelRow(c) { nav.openTwitchChannel(c.login) } }
+                        if (shown.isNotEmpty()) fullWidthItem(key = "fav-div") { HorizontalDivider(color = Yt.colors.divider, thickness = 4.dp) }
                     }
                     val live = shown.mapNotNull { it.live }
                     if (live.isNotEmpty()) {
-                        item(key = "live-head") { SectionHeader("Jetzt live") }
+                        fullWidthItem(key = "live-head") { SectionHeader("Jetzt live") }
                         items(live, key = { "l-" + it.id }) { v -> VideoCard(v, onClick = { nav.openVideo(v) }) }
                     }
                     val offline = shown.filter { it.live == null }
                     if (offline.isNotEmpty()) {
-                        item(key = "off-head") { SectionHeader("Offline") }
-                        items(offline, key = { "o-" + it.login }) { c -> TwitchChannelRow(c) { nav.openTwitchChannel(c.login) } }
+                        fullWidthItem(key = "off-head") { SectionHeader("Offline") }
+                        items(offline, key = { "o-" + it.login }, span = { GridItemSpan(maxLineSpan) }) { c -> TwitchChannelRow(c) { nav.openTwitchChannel(c.login) } }
                     }
                 }
             }
@@ -1037,13 +1041,13 @@ class TwitchCategoryViewModel(private val name: String) : ViewModel() {
 fun TwitchCategoryScreen(name: String) {
     val vm: TwitchCategoryViewModel = viewModel(key = "twitch-category-$name") { TwitchCategoryViewModel(name) }
     val nav = LocalNav.current
-    val listState = rememberLazyListState()
+    val listState = rememberLazyGridState()
     LoadMoreEffect(listState, enabled = vm.streams.next != null) { vm.streams.loadMore() }
 
     Column(Modifier.fillMaxSize()) {
         BackTopBar(vm.game?.displayName ?: name)
-        LazyColumn(state = listState, contentPadding = PaddingValues(bottom = 80.dp), modifier = Modifier.fillMaxSize()) {
-            item(key = "head") {
+        AdaptiveVideoGrid(state = listState, contentPadding = PaddingValues(bottom = 80.dp), modifier = Modifier.fillMaxSize()) { _ ->
+            fullWidthItem(key = "head") {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     AsyncImage(
                         model = vm.game?.boxArt,
@@ -1062,150 +1066,14 @@ fun TwitchCategoryScreen(name: String) {
                     }
                 }
             }
-            item(key = "lang") { LanguageChips(vm.language) { vm.select(it) } }
+            fullWidthItem(key = "lang") { LanguageChips(vm.language) { vm.select(it) } }
             when {
-                vm.streams.items.isEmpty() && vm.streams.loading -> item { LoadingBox(Modifier.padding(top = 40.dp)) }
-                vm.streams.items.isEmpty() && vm.streams.error != null -> item { ErrorBox(vm.streams.error.orEmpty(), onRetry = { vm.load() }) }
-                vm.streams.items.isEmpty() -> item { ErrorBox(if (vm.language.isNotEmpty()) "Gerade keine Streams in dieser Sprache" else "Gerade keine Streams", onRetry = null) }
+                vm.streams.items.isEmpty() && vm.streams.loading -> videoCardPlaceholders()
+                vm.streams.items.isEmpty() && vm.streams.error != null -> fullWidthItem { ErrorBox(vm.streams.error.orEmpty(), onRetry = { vm.load() }) }
+                vm.streams.items.isEmpty() -> fullWidthItem { ErrorBox(if (vm.language.isNotEmpty()) "Gerade keine Streams in dieser Sprache" else "Gerade keine Streams", onRetry = null) }
             }
             items(vm.streams.items, key = { it.id }) { v -> VideoCard(v, onClick = { nav.openVideo(v) }) }
-            if (vm.streams.items.isNotEmpty() && vm.streams.loading) item { LoadingBox() }
-        }
-    }
-}
-
-// ------------------------------------------------------------ Kanal
-
-class TwitchChannelViewModel(private val login: String) : ViewModel() {
-    var channel by mutableStateOf<TwitchChannel?>(null)
-        private set
-    val videos = TwitchList(viewModelScope)
-    /** 0 = Videos, 1 = Clips */
-    var tab by mutableStateOf(0)
-    var period by mutableStateOf(ClipPeriod.WEEK)
-        private set
-    var clips by mutableStateOf<List<VideoItem>?>(null)
-        private set
-    var clipsError by mutableStateOf<String?>(null)
-        private set
-    private var clipsJob: kotlinx.coroutines.Job? = null
-
-    init {
-        load()
-    }
-
-    fun loadClips(p: ClipPeriod = period) {
-        period = p
-        clips = null
-        clipsError = null
-        clipsJob?.cancel()
-        clipsJob = viewModelScope.launch {
-            runCatching { TwitchApi.clips(login, p) }
-                .onSuccess { clips = it }
-                .onFailure { clipsError = it.message ?: "Clips konnten nicht geladen werden" }
-        }
-    }
-
-    fun load() {
-        videos.start(
-            first = {
-                val p = TwitchApi.channelPage(login)
-                channel = p.channel
-                p.videos.items to p.videos.next
-            },
-            more = { cursor -> TwitchApi.channelPage(login, cursor).videos.let { it.items to it.next } },
-        )
-    }
-}
-
-@Composable
-fun TwitchChannelScreen(login: String) {
-    val vm: TwitchChannelViewModel = viewModel(key = "twitch-channel-$login") { TwitchChannelViewModel(login) }
-    val nav = LocalNav.current
-    val listState = rememberLazyListState()
-    val c = vm.channel
-    LoadMoreEffect(listState, enabled = vm.videos.next != null) { vm.videos.loadMore() }
-
-    Column(Modifier.fillMaxSize()) {
-        BackTopBar(c?.name ?: login)
-        LazyColumn(state = listState, contentPadding = PaddingValues(bottom = 80.dp), modifier = Modifier.fillMaxSize()) {
-            if (c?.banner != null) {
-                item(key = "banner") {
-                    AsyncImage(
-                        model = c.banner,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(6.2f)
-                            .background(Yt.colors.chip),
-                    )
-                }
-            }
-            item(key = "head") {
-                Column(Modifier.padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Avatar(c?.avatar, c?.name ?: login, 72.dp, if (c?.live != null) Modifier.border(3.dp, Color(0xFFEB0400), CircleShape) else Modifier)
-                        Spacer(Modifier.width(16.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(c?.name ?: login, color = Yt.colors.text, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                Fmt.joinDot("twitch.tv/$login", c?.followers?.takeIf { it >= 0 }?.let { "${Fmt.count(it)} Follower" }),
-                                color = Yt.colors.textSecondary,
-                                fontSize = 13.sp,
-                            )
-                        }
-                    }
-                    if (!c?.description.isNullOrBlank()) {
-                        Spacer(Modifier.height(10.dp))
-                        Text(c?.description.orEmpty(), color = Yt.colors.textSecondary, fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        FollowButton(login, c?.userId, c?.name ?: login, c?.avatar)
-                        Spacer(Modifier.width(8.dp))
-                        FavoriteButton(login, c?.userId, c?.name ?: login, c?.avatar)
-                    }
-                }
-            }
-            c?.live?.let { live ->
-                item(key = "live-head") { SectionHeader("Jetzt live") }
-                item(key = "live") { VideoCard(live, onClick = { nav.openVideo(live) }) }
-            }
-            // Videos | Clips (wie auf twitch.tv)
-            item(key = "tabs") {
-                Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Chip("Videos", vm.tab == 0, { vm.tab = 0 })
-                    Chip("Clips", vm.tab == 1, {
-                        vm.tab = 1
-                        if (vm.clips == null && vm.clipsError == null) vm.loadClips()
-                    })
-                }
-            }
-            if (vm.tab == 1) {
-                item(key = "clip-periods") {
-                    LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
-                        items(ClipPeriod.entries) { p -> Chip(p.label, vm.period == p, { vm.loadClips(p) }) }
-                    }
-                }
-                val list = vm.clips
-                when {
-                    vm.clipsError != null -> item(key = "clips-error") { ErrorBox(vm.clipsError.orEmpty(), onRetry = { vm.loadClips() }) }
-                    list == null -> item(key = "clips-loading") { LoadingBox(Modifier.padding(top = 40.dp)) }
-                    list.isEmpty() -> item(key = "clips-empty") { ErrorBox("Keine Clips in diesem Zeitraum", onRetry = null) }
-                    else -> items(list, key = { it.id }) { v -> VideoRow(v, onClick = { nav.openVideo(v) }) }
-                }
-                return@LazyColumn
-            }
-            if (vm.videos.items.isNotEmpty()) item(key = "videos-head") { SectionHeader("Vergangene Streams und Videos") }
-            when {
-                vm.videos.items.isEmpty() && vm.videos.loading -> item { LoadingBox(Modifier.padding(top = 40.dp)) }
-                vm.videos.items.isEmpty() && vm.videos.error != null -> item { ErrorBox(vm.videos.error.orEmpty(), onRetry = { vm.load() }) }
-                vm.videos.items.isEmpty() && c != null && c.live == null ->
-                    item { ErrorBox("Keine Videos (Twitch löscht vergangene Streams meist nach einigen Tagen)", onRetry = null) }
-            }
-            items(vm.videos.items, key = { it.id }) { v -> VideoRow(v, onClick = { nav.openVideo(v) }) }
-            if (vm.videos.items.isNotEmpty() && vm.videos.loading) item { LoadingBox() }
+            if (vm.streams.items.isNotEmpty() && vm.streams.loading) fullWidthItem(key = "loading-more") { LoadingBox() }
         }
     }
 }

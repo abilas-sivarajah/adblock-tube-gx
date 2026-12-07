@@ -46,6 +46,8 @@ class TwitchAdBreakOnlineTest {
         @Volatile var nativeEdge = 0L
         /** Wann die eigene Playlist zum ersten Mal wieder ein Live-Stück hinter der Werbung hatte */
         @Volatile var liveAgainAt = 0L
+        /** Was zuletzt in der eigenen Playlist stand (fürs Protokoll) */
+        @Volatile var nativeInfo = ""
         val kindOf = ConcurrentHashMap<String, String>()
         val segKind = ConcurrentHashMap<String, String>()
 
@@ -96,6 +98,8 @@ class TwitchAdBreakOnlineTest {
             }
             TwitchAdBlock.parseMedia(text, url).segs.forEach { segKind[it.uri] = kind }
             if (kind == "native") {
+                val segs = TwitchAdBlock.parseMedia(out.joinToString("\n"), url).segs
+                nativeInfo = "eigene Playlist: ${segs.size} Stücke, ${segs.count { it.ad }} Werbung, ${segs.size - 1 - segs.indexOfLast { it.ad }} live am Ende"
                 nativeEdge = edge
                 if (liveAfter && liveAgainAt == 0L) liveAgainAt = System.currentTimeMillis()
             }
@@ -175,7 +179,7 @@ class TwitchAdBreakOnlineTest {
             val last = p.segs.last()
             val kind = if (last.uri.startsWith(TwitchAdBlock.HOLD_URL)) "hold" else sim.segKind[last.uri] ?: "?"
             val fresh = synchronized(events) { events.toList() }
-            println("[$label +${(System.currentTimeMillis() - t0) / 1000}s] $kind ${p.segs.first().seq}..${last.seq} ${fresh.takeLast(4)}")
+            println("[$label +${(System.currentTimeMillis() - t0) / 1000}s] $kind ${p.segs.first().seq}..${last.seq} ${fresh.takeLast(4)} | ${sim.nativeInfo}")
             return kind
         }
 

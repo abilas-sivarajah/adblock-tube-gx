@@ -1,5 +1,16 @@
 package de.abilas.gxtube.ui.screens
 
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
+import de.abilas.gxtube.ui.watch.SeekBar
+import de.abilas.gxtube.ui.components.VideoMenuSheet
+import de.abilas.gxtube.ui.components.MenuAction
+import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -37,11 +48,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -70,7 +79,6 @@ import de.abilas.gxtube.ui.watch.CommentsSheet
 import de.abilas.gxtube.ui.watch.PlayerSurface
 import de.abilas.gxtube.ui.watch.rememberPlayerState
 import de.abilas.gxtube.ui.components.Avatar
-import de.abilas.gxtube.ui.theme.YtColors
 import de.abilas.gxtube.util.Fmt
 import kotlinx.coroutines.launch
 
@@ -80,12 +88,15 @@ fun ShortsScreen() {
     val start by ShortsLaunch.start.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var loadError by remember { mutableStateOf(false) }
+    var menuOpen by remember { mutableStateOf(false) }
+    val nav = LocalNav.current
 
     val list = remember(feed, start) {
         val s = start
         if (s == null) feed else listOf(s) + feed.filterNot { it.id == s.id }
     }
     val pager = rememberPagerState { list.size }
+    val current = list.getOrNull(pager.settledPage)
 
     LaunchedEffect(Unit) {
         runCatching { ShortsFeed.ensureLoaded() }.onFailure { loadError = true }
@@ -97,6 +108,9 @@ fun ShortsScreen() {
     LaunchedEffect(pager.settledPage, list) {
         val video = list.getOrNull(pager.settledPage) ?: return@LaunchedEffect
         PlayerController.playShort(video)
+        // Die nächsten zwei schon vorbereiten – beim Wischen starten sie dann sofort
+        list.getOrNull(pager.settledPage + 1)?.let { PlayerController.prefetch(it) }
+        list.getOrNull(pager.settledPage + 2)?.let { PlayerController.prefetch(it) }
         if (pager.settledPage >= list.size - 4) runCatching { ShortsFeed.loadMore() }
     }
     DisposableEffect(Unit) {
@@ -137,14 +151,48 @@ fun ShortsScreen() {
                 if (video != null) ShortPage(video, current = page == pager.settledPage)
             }
         }
-        Text(
-            "Shorts",
-            color = Color.White,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier
+        // Oben: Verlauf, Titel, Suche und Menü zum aktuellen Short
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(120.dp)
+                .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.45f), Color.Transparent))),
+        )
+        Row(
+            Modifier
                 .statusBarsPadding()
-                .padding(16.dp),
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 4.dp, top = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Shorts", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            IconButton(onClick = { nav.openSearch("", youtube = true) }) {
+                Icon(Icons.Outlined.Search, "Suchen", tint = Color.White, modifier = Modifier.size(26.dp))
+            }
+            IconButton(onClick = { menuOpen = true }, enabled = current != null) {
+                Icon(Icons.Filled.MoreVert, "Optionen", tint = Color.White, modifier = Modifier.size(26.dp))
+            }
+        }
+    }
+
+    val video = current
+    if (menuOpen && video != null) {
+        VideoMenuSheet(
+            video,
+            extra = listOf(
+                MenuAction("Kein Interesse", Icons.Outlined.Block) {
+                    Library.hide(video)
+                    scope.launch { pager.animateScrollToPage(pager.settledPage + 1) }
+                },
+                MenuAction("Neue Shorts laden", Icons.Outlined.Refresh) {
+                    scope.launch {
+                        runCatching { ShortsFeed.refresh() }
+                        ShortsLaunch.start.value = null
+                        pager.scrollToPage(0)
+                    }
+                },
+            ),
+            onDismiss = { menuOpen = false },
         )
     }
 }
@@ -160,6 +208,9 @@ private fun ShortPage(video: VideoItem, current: Boolean) {
     val shown = n?.video ?: video
     val ps = rememberPlayerState()
     var showComments by remember { mutableStateOf(false) }
+    // Beim Ziehen an der Zeitleiste: Zielzeit groß in der Mitte, Rest ausgeblendet (wie in der YouTube-App)
+    var scrub by remember { mutableStateOf<Long?>(null) }
+    val overlay by animateFloatAsState(if (scrub == null) 1f else 0f, label = "shortOverlay")
     val liked = Library.isLiked(lib, video.id)
     val disliked = video.id in lib.disliked
 
@@ -220,6 +271,7 @@ private fun ShortPage(video: VideoItem, current: Boolean) {
         Box(
             Modifier
                 .align(Alignment.BottomCenter)
+                .graphicsLayer { alpha = overlay }
                 .fillMaxWidth()
                 .height(220.dp)
                 .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.7f)))),
@@ -229,7 +281,8 @@ private fun ShortPage(video: VideoItem, current: Boolean) {
         Column(
             Modifier
                 .align(Alignment.BottomEnd)
-                .padding(end = 6.dp, bottom = 28.dp),
+                .graphicsLayer { alpha = overlay }
+                .padding(end = 0.dp, bottom = 34.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
@@ -251,7 +304,8 @@ private fun ShortPage(video: VideoItem, current: Boolean) {
         Column(
             Modifier
                 .align(Alignment.BottomStart)
-                .padding(start = 12.dp, end = 80.dp, bottom = 24.dp),
+                .graphicsLayer { alpha = overlay }
+                .padding(start = 12.dp, end = 84.dp, bottom = 30.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Avatar(
@@ -300,22 +354,33 @@ private fun ShortPage(video: VideoItem, current: Boolean) {
             )
         }
 
-        // Fortschritt
+        // Zeitleiste: dünn, beim Ziehen dick mit Punkt; Zielzeit groß in der Mitte
         if (current && n != null && ps.duration > 0) {
-            Box(
-                Modifier
-                    .align(Alignment.BottomStart)
-                    .fillMaxWidth()
-                    .height(2.dp)
-                    .background(Color.White.copy(alpha = 0.3f)),
-            ) {
-                Box(
-                    Modifier
-                        .fillMaxWidth((ps.position.toFloat() / ps.duration).coerceIn(0f, 1f))
-                        .height(2.dp)
-                        .background(YtColors.Red),
+            scrub?.let { ms ->
+                Text(
+                    "${Fmt.durationMs(ms)} / ${Fmt.durationMs(ps.duration)}",
+                    color = Color.White,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.Black.copy(alpha = 0.45f))
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                 )
             }
+            SeekBar(
+                position = ps.position,
+                duration = ps.duration,
+                buffered = ps.buffered,
+                segments = emptyList(),
+                showThumb = false,
+                onScrub = { scrub = it },
+                onSeek = { PlayerController.seekTo(it) },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .offset(y = 8.dp),
+            )
         }
     }
 
@@ -329,7 +394,7 @@ private fun ShortAction(icon: ImageVector, label: String, onClick: () -> Unit) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
-            .width(64.dp)
+            .width(78.dp)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -346,6 +411,6 @@ private fun ShortAction(icon: ImageVector, label: String, onClick: () -> Unit) {
             Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(28.dp))
         }
         Spacer(Modifier.height(2.dp))
-        Text(label, color = Color.White, fontSize = 12.sp, textAlign = TextAlign.Center, maxLines = 1)
+        Text(label, color = Color.White, fontSize = 11.sp, textAlign = TextAlign.Center, maxLines = 1, softWrap = false)
     }
 }

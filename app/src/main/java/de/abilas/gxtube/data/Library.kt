@@ -76,12 +76,20 @@ data class Settings(
     val twitchChat: Boolean = true,
     /** Chat im Querformat neben dem Video zeigen (wie in der Twitch-App) */
     val twitchLandscapeChat: Boolean = false,
+    /** Im Querformat den Chat halbtransparent über das Video legen statt daneben */
+    val twitchChatOverlay: Boolean = false,
     /** Beim Betreten die letzten Chat-Nachrichten laden (recent-messages.robotty.de) */
     val twitchChatHistory: Boolean = true,
     /** Uhrzeit vor Chat-Nachrichten */
     val twitchChatTimestamps: Boolean = false,
     /** Twitch-Werbung zuerst als gesehen melden (Ad-Spoofing), sonst übernehmen allein die Ersatz-Sitzungen */
     val twitchAdSpoofing: Boolean = true,
+    /** Playlist-Proxy gegen Werbung: "off", "fallback" (nur wenn keine eigene Sitzung werbefrei ist) oder "always" */
+    val twitchProxyMode: String = "fallback",
+    /** Eigene Proxy-Adressen (mehrere mit Leerzeichen); leer = luminous.dev */
+    val twitchProxyUrl: String = "",
+    /** Twitch in 1440p / HEVC / AV1 anfragen (Enhanced Broadcasting), sonst nur H.264 */
+    val twitchEnhanced: Boolean = false,
     /** Untertitel automatisch einschalten (in [captionLang], "" = erste verfügbare) */
     val captions: Boolean = false,
     val captionLang: String = "de",
@@ -89,6 +97,8 @@ data class Settings(
     val dearrow: Boolean = false,
     /** Return YouTube Dislike: Dislike-Zahl unter dem Video */
     val returnDislike: Boolean = false,
+    /** Ambient-Modus: Farben des Videos leuchten im dunklen Design unter dem Player */
+    val ambient: Boolean = true,
 )
 
 /** Shorts herausfiltern, wenn sie in den Einstellungen ausgeschaltet sind. */

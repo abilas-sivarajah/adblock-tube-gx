@@ -36,7 +36,12 @@ object TwitchPlayer {
 
     fun init(context: Context) {
         val app = context.applicationContext
-        adBlock = TwitchAdBlock(Http.client, holdTs = { app.assets.open("twitch_hold.ts").use { it.readBytes() } }, spoofingEnabled = { Library.settings.twitchAdSpoofing }) { e ->
+        adBlock = TwitchAdBlock(
+            Http.client,
+            holdTs = { app.assets.open("twitch_hold.ts").use { it.readBytes() } },
+            spoofingEnabled = { Library.settings.twitchAdSpoofing },
+            proxySettings = { Library.settings.let { TwitchAdBlock.Proxy(it.twitchProxyMode, it.twitchProxyUrl) } },
+        ) { e ->
             _ads.update { s ->
                 when (e) {
                     TwitchAdBlock.Event.AdStart -> s.copy(blocked = s.blocked + 1)
@@ -46,6 +51,7 @@ object TwitchPlayer {
                     is TwitchAdBlock.Event.Bridge -> s.copy(bridge = e.on)
                     is TwitchAdBlock.Event.BackupUsed -> s
                     is TwitchAdBlock.Event.AdSpoofed -> s
+                    is TwitchAdBlock.Event.Summary -> s
                 }
             }
         }
@@ -56,12 +62,25 @@ object TwitchPlayer {
         _ads.value = TwitchAdState()
     }
 
+    /**
+     * Live wie auf twitch.tv: etwa 4 s hinter der Live-Kante statt ExoPlayers Vorgabe (3 Stücke Zielzeit – lag
+     * 6–12 s hinter dem Chat). Liegt der Player weiter zurück, holt er leicht beschleunigt auf; hängt er, rückt
+     * ExoPlayer das Ziel selbst ein Stück nach hinten (bis [maxOffsetMs]).
+     */
+    val LIVE: MediaItem.LiveConfiguration = MediaItem.LiveConfiguration.Builder()
+        .setTargetOffsetMs(4_000)
+        .setMinOffsetMs(2_000)
+        .setMaxOffsetMs(15_000)
+        .setMinPlaybackSpeed(0.97f)
+        .setMaxPlaybackSpeed(1.04f)
+        .build()
+
     fun source(url: String, item: MediaItem): MediaSource {
         val upstream = DefaultHttpDataSource.Factory()
             .setUserAgent(Http.USER_AGENT)
             .setAllowCrossProtocolRedirects(true)
         return HlsMediaSource.Factory(TwitchDataSource.Factory(upstream, adBlock))
-            .createMediaSource(item.buildUpon().setUri(url).setMimeType(MimeTypes.APPLICATION_M3U8).build())
+            .createMediaSource(item.buildUpon().setUri(url).setMimeType(MimeTypes.APPLICATION_M3U8).setLiveConfiguration(LIVE).build())
     }
 
     /** Clip: MP4-Datei direkt. */

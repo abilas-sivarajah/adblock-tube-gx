@@ -6,7 +6,6 @@ import android.net.Uri
 import android.os.Build
 import android.util.Log
 import androidx.media3.common.C
-import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.database.StandaloneDatabaseProvider
@@ -26,10 +25,7 @@ import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
-import androidx.media3.extractor.Extractor
-import androidx.media3.extractor.ExtractorsFactory
-import androidx.media3.extractor.text.DefaultSubtitleParserFactory
-import androidx.media3.extractor.text.SubtitleExtractor
+import androidx.media3.exoplayer.source.SingleSampleMediaSource
 import de.abilas.gxtube.data.Http
 import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.services.youtube.dashmanifestcreators.YoutubeOtfDashManifestCreator
@@ -45,6 +41,7 @@ import org.schabi.newpipe.extractor.stream.SubtitlesStream
 import org.schabi.newpipe.extractor.stream.VideoStream
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.util.Locale
 
 /**
  * Macht aus den Streams von NewPipe Extractor eine abspielbare Quelle für ExoPlayer.
@@ -58,6 +55,9 @@ object StreamResolver {
 
     /** Untertitel eines Videos ([mimeType]: WebVTT, TTML oder SRT – so wie YouTube sie liefert). */
     data class CaptionTrack(val key: String, val lang: String, val label: String, val auto: Boolean, val url: String, val mimeType: String = MimeTypes.TEXT_VTT)
+
+    /** Tonspur eines Videos mit mehreren (Original, Synchronfassungen, Audiodeskription). [id]: audioTrackId von YouTube. */
+    data class AudioOption(val id: String, val label: String, val lang: String?, val original: Boolean)
 
     /** Unterstützte Formate der Untertitel, das beste zuerst. */
     private val captionFormats = linkedMapOf(
@@ -74,7 +74,14 @@ object StreamResolver {
         val isLive: Boolean,
         /** Mehrere Qualitäten in einem Manifest: ExoPlayer schaltet selbst hoch und runter */
         val adaptive: Boolean = false,
+        /** Höhen, zwischen denen ohne Neuladen gewechselt werden kann (siehe [QualityTarget]) */
+        val ladder: List<Int> = emptyList(),
+        /** Tonspuren in der Quelle: audioTrackId ("" = die einzige) → Nummer ihres AdaptationSets */
+        val audioSets: Map<String, Int> = emptyMap(),
     )
+
+    /** Höchstens so viele Untertitel kommen in die Quelle (geladen wird ohnehin nur der gewählte). */
+    private const val MAX_CAPTION_TRACKS = 60
 
     @Volatile private var cache: SimpleCache? = null
 
@@ -150,6 +157,17 @@ object StreamResolver {
         }
     }
 
+    /**
+     * Reihenfolge bei gleicher Auflösung und Bildrate: VP9 zuerst, wenn das Gerät es in Hardware dekodiert
+     * (bessere Bildqualität bei gleicher Datenmenge, spart Akku) – sonst H.264. AV1 nur, wenn nichts anderes geht.
+     */
+    private fun codecPreference(v: VideoStream): Int = when (codecRank(v)) {
+        0 -> if (vp9Hardware) 1 else 0
+        1 -> if (vp9Hardware) 0 else 1
+        2 -> 2
+        else -> 9
+    }
+
     private fun heightOf(v: VideoStream): Int =
         v.height.takeIf { it > 0 }
             ?: Regex("(\\d+)p").find(v.resolution.orEmpty())?.groupValues?.get(1)?.toIntOrNull()
@@ -198,16 +216,54 @@ object StreamResolver {
             .distinctBy { it.key }
             .sortedBy { it.auto }
 
-    private fun pickAudio(info: StreamInfo): AudioStream? {
-        val usableAudio = info.audioStreams.filter { usable(it) }
-        val original = usableAudio.filter {
-            it.audioTrackType == null || it.audioTrackType == AudioTrackType.ORIGINAL
-        }.ifEmpty { usableAudio }
-        return original.sortedWith(
-            compareBy<AudioStream> { if (it.format == MediaFormat.WEBMA_OPUS || it.format == MediaFormat.WEBMA) 0 else 1 }
-                .thenByDescending { maxOf(it.averageBitrate, it.bitrate) },
-        ).firstOrNull()
+    /**
+     * Tonspuren, wenn es mehrere gibt (sonst leer): das Original zuerst, dann Synchronfassungen und
+     * Audiodeskription nach Namen. Namen auf Deutsch aus der Sprache ("Englisch (Original)"); gibt es eine Sprache
+     * mehrfach (Chinesisch vereinfacht/traditionell), mit Zusatz – ohne Sprache der Name von YouTube.
+     */
+    fun audioTracks(info: StreamInfo): List<AudioOption> {
+        val byTrack = info.audioStreams.filter { usable(it) && !it.audioTrackId.isNullOrBlank() }.groupBy { it.audioTrackId!! }
+        if (byTrack.size < 2) return emptyList()
+        fun language(l: Locale?) = l?.getDisplayLanguage(Locale.GERMAN)?.takeIf { it.isNotBlank() && it != l.language }
+            ?.replaceFirstChar { it.titlecase(Locale.GERMAN) }
+        val counts = byTrack.values.mapNotNull { language(it.first().audioLocale) }.groupingBy { it }.eachCount()
+        return byTrack.map { (id, streams) ->
+            val s = streams.first()
+            val locale = s.audioLocale
+            val lang = language(locale)
+            val name = when {
+                lang != null && (counts[lang] ?: 0) > 1 ->
+                    locale!!.getDisplayName(Locale.GERMAN).replaceFirstChar { it.titlecase(Locale.GERMAN) }
+                        .replace("(HANS)", "(vereinfacht)", ignoreCase = true)
+                        .replace("(HANT)", "(traditionell)", ignoreCase = true)
+                lang != null -> lang
+                else -> s.audioTrackName?.trim()?.takeIf { it.isNotEmpty() } ?: id
+            }
+            val label = when (s.audioTrackType) {
+                AudioTrackType.ORIGINAL -> if (name.contains("original", true)) name else "$name (Original)"
+                AudioTrackType.DESCRIPTIVE -> "$name (Audiodeskription)"
+                else -> name
+            }
+            AudioOption(id, label, locale?.language?.takeIf { it.isNotBlank() }, s.audioTrackType == AudioTrackType.ORIGINAL)
+        }.sortedWith(compareByDescending<AudioOption> { it.original }.thenBy { it.label.lowercase(Locale.GERMAN) })
     }
+
+    /** Ton der Spur [trackId] (null: das Original). */
+    private fun pickAudio(info: StreamInfo, trackId: String? = null): AudioStream? {
+        val usableAudio = info.audioStreams.filter { usable(it) }
+        val chosen = if (trackId != null) usableAudio.filter { it.audioTrackId == trackId } else emptyList()
+        return bestAudio(
+            chosen.ifEmpty {
+                usableAudio.filter { it.audioTrackType == null || it.audioTrackType == AudioTrackType.ORIGINAL }.ifEmpty { usableAudio }
+            },
+        )
+    }
+
+    /** Opus vor AAC, dann die höchste Bitrate. */
+    private fun bestAudio(list: List<AudioStream>): AudioStream? = list.sortedWith(
+        compareBy<AudioStream> { if (it.format == MediaFormat.WEBMA_OPUS || it.format == MediaFormat.WEBMA) 0 else 1 }
+            .thenByDescending { maxOf(it.averageBitrate, it.bitrate) },
+    ).firstOrNull()
 
     private fun pickVideoOnly(info: StreamInfo, maxHeight: Int): VideoStream? {
         val candidates = info.videoOnlyStreams.filter { usable(it) && codecRank(it) != null }
@@ -219,7 +275,7 @@ object StreamResolver {
         return fitting.sortedWith(
             compareByDescending<VideoStream> { heightOf(it) }
                 .thenByDescending { fpsOf(it).coerceAtMost(60) }
-                .thenBy { codecRank(it) ?: 9 },
+                .thenBy { codecPreference(it) },
         ).firstOrNull()
     }
 
@@ -233,36 +289,46 @@ object StreamResolver {
     // ------------------------------------------------------------ Quellen bauen
 
     /**
-     * Quelle für ExoPlayer. [adaptive]: alle Qualitäten bis [maxHeight] in einem Manifest (ExoPlayer wählt
-     * nach Leitung), sonst genau eine. [caption]: diese Untertitel als zusätzliche Spur.
+     * Quelle für ExoPlayer. [adaptive]: alle Qualitäten eines Codecs in einem Manifest (ExoPlayer wählt nach
+     * Leitung, höchstens [maxHeight], oder fest – siehe [QualityTarget]) und alle Tonspuren; sonst genau eine
+     * Qualität bis [maxHeight] mit der Tonspur [audioTrack]. [captions]: alle Untertitel als zusätzliche Spuren
+     * (geladen wird nur die gewählte).
      */
-    fun resolve(context: Context, info: StreamInfo, maxHeight: Int, item: MediaItem, adaptive: Boolean = false, caption: CaptionTrack? = null): Resolved {
-        val r = resolveMain(context, info, maxHeight, item, adaptive)
-        if (caption == null || r.isLive) return r
-        return r.copy(source = MergingMediaSource(r.source, subtitleSource(caption)))
+    fun resolve(
+        context: Context,
+        info: StreamInfo,
+        maxHeight: Int,
+        item: MediaItem,
+        adaptive: Boolean = false,
+        captions: List<CaptionTrack> = emptyList(),
+        audioTrack: String? = null,
+    ): Resolved {
+        val r = resolveMain(context, info, maxHeight, item, adaptive, audioTrack)
+        if (captions.isEmpty() || r.isLive) return r
+        val durationUs = if (info.duration > 0) info.duration * 1_000_000L else C.TIME_UNSET
+        val subs = captions.take(MAX_CAPTION_TRACKS).map { subtitleSource(it, durationUs) }
+        return r.copy(source = MergingMediaSource(r.source, *subs.toTypedArray()))
     }
-
-    private val subtitleParsers = DefaultSubtitleParserFactory()
 
     /**
-     * Untertitel als eigene Quelle. Die Datei wird schon beim Laden in Untertitel-Stücke zerlegt (wie es
-     * Media3 selbst für Untertitel macht) – roh als TTML/WebVTT an den Player gegeben, bricht Media3 seit
-     * 1.4 die Wiedergabe ab ("Legacy decoding is disabled").
+     * Untertitel als eigene Quelle: Die Datei wird erst geladen, wenn die Spur gewählt wird – so stecken alle
+     * Untertitel in der Quelle und der Wechsel kommt ohne Neuladen aus. Zerlegt werden sie im Untertitel-Renderer
+     * (PlayerController schaltet dafür das "Legacy Decoding" ein). Fehlt die Datei, bleibt es still, statt die
+     * Wiedergabe abzubrechen.
      */
-    private fun subtitleSource(track: CaptionTrack): MediaSource {
-        val format = Format.Builder()
-            .setSampleMimeType(track.mimeType)
+    private fun subtitleSource(track: CaptionTrack, durationUs: Long): MediaSource {
+        val config = MediaItem.SubtitleConfiguration.Builder(Uri.parse(track.url))
+            .setMimeType(track.mimeType)
             .setLanguage(track.lang)
             .setLabel(track.label)
-            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
             .setId(track.key)
             .build()
-        require(subtitleParsers.supportsFormat(format)) { "Untertitel-Format ${track.mimeType} wird nicht unterstützt" }
-        val extractors = ExtractorsFactory { arrayOf<Extractor>(SubtitleExtractor(subtitleParsers.create(format), format)) }
-        return ProgressiveMediaSource.Factory(liveDataSource, extractors).createMediaSource(MediaItem.fromUri(track.url))
+        return SingleSampleMediaSource.Factory(liveDataSource)
+            .setTreatLoadErrorsAsEndOfStream(true)
+            .createMediaSource(config, durationUs)
     }
 
-    private fun resolveMain(context: Context, info: StreamInfo, maxHeight: Int, item: MediaItem, adaptive: Boolean): Resolved {
+    private fun resolveMain(context: Context, info: StreamInfo, maxHeight: Int, item: MediaItem, adaptive: Boolean, audioTrack: String?): Resolved {
         val type = info.streamType
         if (type == StreamType.LIVE_STREAM || type == StreamType.AUDIO_LIVE_STREAM) {
             val hls = info.hlsUrl
@@ -279,7 +345,7 @@ object StreamResolver {
         }
 
         val options = options(info)
-        val audio = pickAudio(info)
+        val audio = pickAudio(info, audioTrack)
         val videoOnly = pickVideoOnly(info, maxHeight)
         val muxed = pickMuxed(info, maxHeight)
 
@@ -291,11 +357,14 @@ object StreamResolver {
             useSplit -> {
                 val v = videoOnly!!
                 val a = audio!!
-                val abr = if (adaptive) runCatching { adaptiveSource(context, info, v, a, maxHeight, item) }
+                val abr = if (adaptive) runCatching { adaptiveSource(context, info, v, item) }
                     .onFailure { Log.w(TAG, "Automatische Qualität nicht möglich, nehme eine feste", it) }
                     .getOrNull() else null
                 if (abr != null) {
-                    Resolved(abr, heightOf(v), v.width, options, isLive = false, adaptive = true)
+                    Resolved(
+                        abr.source, heightOf(v), v.width, options, isLive = false, adaptive = true,
+                        ladder = abr.heights, audioSets = abr.audioSets,
+                    )
                 } else {
                     Resolved(
                         MergingMediaSource(true, sourceFor(context, v, info, item), sourceFor(context, a, info, item)),
@@ -331,18 +400,21 @@ object StreamResolver {
         return DashManifestParser().parse(Uri.parse(stream.content), ByteArrayInputStream(mpd.toByteArray(Charsets.UTF_8)))
     }
 
+    private class Adaptive(val source: MediaSource, val heights: List<Int>, val audioSets: Map<String, Int>)
+
     /**
-     * Ein DASH-Manifest mit allen Videospuren desselben Codecs bis [maxHeight] und der Tonspur – wie im
-     * YouTube-Player schaltet ExoPlayer dann nach Leitung hoch und runter, statt bei schlechtem Netz zu stocken.
+     * Ein DASH-Manifest mit allen Videospuren desselben Codecs wie [best] und allen Tonspuren (je eine pro
+     * Sprachfassung) – wie im YouTube-Player schaltet ExoPlayer dann nach Leitung hoch und runter, statt bei
+     * schlechtem Netz zu stocken. Feste Qualität, Tonspur und Untertitel wechseln darin ohne Neuladen.
      * Nur für normale Videos mit getrennten Spuren (keine Live-/DVR-Streams); sonst null.
      */
-    private fun adaptiveSource(context: Context, info: StreamInfo, best: VideoStream, audio: AudioStream, maxHeight: Int, item: MediaItem): MediaSource? {
+    private fun adaptiveSource(context: Context, info: StreamInfo, best: VideoStream, item: MediaItem): Adaptive? {
         if (info.streamType != StreamType.VIDEO_STREAM) return null
-        if (best.deliveryMethod != DeliveryMethod.PROGRESSIVE_HTTP || audio.deliveryMethod != DeliveryMethod.PROGRESSIVE_HTTP || audio.itagItem == null) return null
+        if (best.deliveryMethod != DeliveryMethod.PROGRESSIVE_HTTP) return null
         val family = codecFamily(best) ?: return null
         val ladder = info.videoOnlyStreams
             .filter { usable(it) && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.itagItem != null }
-            .filter { codecRank(it) != null && codecFamily(it) == family && heightOf(it) in 144..maxHeight }
+            .filter { codecRank(it) != null && codecFamily(it) == family && heightOf(it) >= 144 }
             // Je Auflösung und Bildrate die Spur mit der höchsten Bitrate
             .groupBy { heightOf(it) to fpsOf(it).coerceAtMost(60) }
             .map { (_, list) -> list.maxBy { it.bitrate } }
@@ -351,24 +423,39 @@ object StreamResolver {
             runCatching { parsedManifest(v, info).getPeriod(0).adaptationSets.firstOrNull()?.representations?.firstOrNull() }.getOrNull()
         }
         if (video.size < 2) return null
-        val audioManifest = parsedManifest(audio, info)
-        val audioSet = audioManifest.getPeriod(0).adaptationSets.firstOrNull() ?: return null
+
+        // Tonspuren: je Sprachfassung die beste (das Original wählt ExoPlayer von selbst – YouTube kennzeichnet
+        // es im Manifest als "main")
+        val audioByTrack = info.audioStreams
+            .filter { usable(it) && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.itagItem != null }
+            .groupBy { it.audioTrackId.orEmpty() }
+            .mapNotNull { (id, list) -> bestAudio(list)?.let { id to it } }
+        val audioSets = mutableMapOf<String, Int>()
+        var baseManifest: DashManifest? = null
+        val audioAdaptationSets = audioByTrack.mapNotNull { (id, stream) ->
+            val manifest = runCatching { parsedManifest(stream, info) }.getOrNull() ?: return@mapNotNull null
+            val set = manifest.getPeriod(0).adaptationSets.firstOrNull() ?: return@mapNotNull null
+            val setId = 1 + audioSets.size
+            audioSets[id] = setId
+            if (baseManifest == null || stream.audioTrackType == AudioTrackType.ORIGINAL) baseManifest = manifest
+            AdaptationSet(setId.toLong(), C.TRACK_TYPE_AUDIO, set.representations, set.accessibilityDescriptors, set.essentialProperties, set.supplementalProperties)
+        }
+        if (audioAdaptationSets.isEmpty()) return null
         val period = Period(
             null,
             0,
-            listOf(
-                AdaptationSet(0, C.TRACK_TYPE_VIDEO, video.sortedByDescending { it.format.height }, emptyList(), emptyList(), emptyList()),
-                AdaptationSet(1, C.TRACK_TYPE_AUDIO, audioSet.representations, audioSet.accessibilityDescriptors, audioSet.essentialProperties, audioSet.supplementalProperties),
-            ),
+            listOf(AdaptationSet(0, C.TRACK_TYPE_VIDEO, video.sortedByDescending { it.format.height }, emptyList(), emptyList(), emptyList())) +
+                audioAdaptationSets,
         )
-        val base = audioManifest
+        val base = baseManifest!!
         val manifest = DashManifest(
             base.availabilityStartTimeMs, base.durationMs, base.minBufferTimeMs, false, base.minUpdatePeriodMs,
             base.timeShiftBufferDepthMs, base.suggestedPresentationDelayMs, base.publishTimeMs, base.programInformation,
             base.utcTiming, base.serviceDescription, base.location, listOf(period),
         )
         val ds = ytDash(context)
-        return DashMediaSource.Factory(DefaultDashChunkSource.Factory(ds), ds).createMediaSource(manifest, item)
+        val source = DashMediaSource.Factory(DefaultDashChunkSource.Factory(ds), ds).createMediaSource(manifest, item)
+        return Adaptive(source, video.map { it.format.height }.filter { it > 0 }.distinct().sortedDescending(), audioSets)
     }
 
     private fun liveItem(item: MediaItem, url: String): MediaItem = item.buildUpon()

@@ -130,4 +130,81 @@ class OnlineSmokeTest {
             "${sb.segments.size} Abschnitte, Highlight ${sb.highlightMs}, ganzes Video: ${sb.fullLabel}"
         }
     }
+
+    @Test
+    fun channelSortAndHandle() = runBlocking {
+        val url = "https://www.youtube.com/@LinusTechTips"
+        report("Kanal") {
+            val page = runBlocking { YouTubeRepo.channel(url) }
+            val tab = page.tabs.first { it.key == "videos" }
+            val info = org.schabi.newpipe.extractor.channel.tabs.ChannelTabInfo.getInfo(YouTubeRepo.service, tab.handler)
+            val (meta, sorts) = runBlocking { YouTubeRepo.channelExtras(url, "videos") }
+            val sorted = sorts.getOrNull(1)?.let { s -> runBlocking { YouTubeRepo.channelTabSorted(tab, page.ref, s.token) } }
+            val first = sorted?.items?.firstOrNull() as? de.abilas.gxtube.data.ListEntry.Video
+            val plain = info.relatedItems.take(3).joinToString { (it as? org.schabi.newpipe.extractor.stream.StreamInfoItem)?.let { s -> "${s.viewCount}/${s.textualUploadDate}" }.orEmpty() }
+            "unsortiert Aufrufe [$plain]; Folgeseite-IDs ${info.nextPage?.ids}; Kopf $meta; Chips ${sorts.map { it.label + (if (it.selected) "*" else "") }}; " +
+                "nach '${sorts.getOrNull(1)?.label}': ${sorted?.items?.size} Einträge, erstes ${first?.video?.title} (${first?.video?.viewCount} Aufrufe, Kanal ${first?.video?.channelName}), weitere: ${sorted?.loadMore != null}"
+        }
+        report("Kanal-Shorts sortiert") {
+            val page = runBlocking { YouTubeRepo.channel(url) }
+            val tab = page.tabs.first { it.key == "shorts" }
+            val (_, sorts) = runBlocking { YouTubeRepo.channelExtras(page.ref.url, "shorts") }
+            val sorted = sorts.getOrNull(1)?.let { s -> runBlocking { YouTubeRepo.channelTabSorted(tab, page.ref, s.token) } }
+            val first = sorted?.items?.firstOrNull() as? de.abilas.gxtube.data.ListEntry.Video
+            "Chips ${sorts.map { it.label + (if (it.selected) "*" else "") }}; nach '${sorts.getOrNull(1)?.label}': ${sorted?.items?.size} Einträge, " +
+                "erstes ${first?.video?.title} (${first?.video?.viewCount} Aufrufe), weitere: ${sorted?.loadMore != null}"
+        }
+    }
+
+    @Test
+    fun commentsNewestFirst() = runBlocking {
+        val url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+        report("Kommentare Top") {
+            val r = runBlocking { YouTubeRepo.comments(url) }
+            "${r.count} gesamt, erste: ${r.page.items.take(3).joinToString { it.date }}"
+        }
+        report("Kommentare Neueste") {
+            val page = runBlocking { YouTubeRepo.newestComments(url) }
+            if (page == null) "kein Sortiermenü" else "${page.items.size} geladen, erste: ${page.items.take(5).joinToString { it.date }}, weitere: ${page.loadMore != null}"
+        }
+    }
+
+    @Test
+    fun twitchStreamExtras() = runBlocking {
+        val home = runBlocking { de.abilas.gxtube.twitch.TwitchApi.home("de") }
+        report("Twitch-Tags") { home.streams.take(4).joinToString(" | ") { "${it.channelName}: ${it.tags}" } }
+        report("Twitch-Zeitpläne") {
+            listOf("gronkh", "handofblood", "trymacs", "papaplatte", "stegi", "shroud", "pokimane", "tarik", "lirik", "summit1g")
+                .joinToString { l -> l + "=" + runCatching { runBlocking { de.abilas.gxtube.twitch.TwitchApi.about(l) }.schedule.size }.getOrElse { "?" } }
+        }
+        val login = home.streams.firstOrNull()?.twitchLogin ?: "zdf"
+        report("Twitch-Über $login") {
+            val a = runBlocking { de.abilas.gxtube.twitch.TwitchApi.about(login) }
+            "Panels ${a.panels.size} (${a.panels.take(3).joinToString { it.title }}), zuletzt live ${a.lastLive?.title?.take(30)}, Termine ${a.schedule.size}"
+        }
+        de.abilas.gxtube.twitch.TwitchVideoType.entries.forEach { t ->
+            report("Twitch-Videos ${t.label}") {
+                val p = runBlocking { de.abilas.gxtube.twitch.TwitchApi.channelVideos("montanablack88", t) }
+                "${p.items.size}, weitere: ${p.next != null}, erstes: ${p.items.firstOrNull()?.title?.take(40)}"
+            }
+        }
+    }
+
+    @Test
+    fun twitchChannelEvents() = runBlocking {
+        val streams = runBlocking { de.abilas.gxtube.twitch.TwitchApi.home("de") }.streams.take(8)
+        for (s in streams) {
+            val login = s.twitchLogin ?: continue
+            report("Twitch-Ereignisse $login") {
+                val (pred, pin) = runBlocking { de.abilas.gxtube.twitch.TwitchEvents.current(null, login) }
+                "Vorhersage: ${pred?.let { "${it.title} (${it.status}, ${it.outcomes.joinToString { o -> "${o.title} ${o.points}" }})" }}, angepinnt: ${pin?.let { "${it.sender}: ${it.text.take(40)}" }}"
+            }
+        }
+        // Auch über die Kanal-ID (wenn der Login fehlt)
+        report("Twitch-Ereignisse per ID") {
+            val id = runBlocking { de.abilas.gxtube.twitch.TwitchApi.users(listOf("montanablack88")) }.first().userId
+            val r = runBlocking { de.abilas.gxtube.twitch.TwitchEvents.current(id, null) }
+            "ID $id → Vorhersage ${r.first?.title}, angepinnt ${r.second?.text?.take(30)}"
+        }
+    }
 }

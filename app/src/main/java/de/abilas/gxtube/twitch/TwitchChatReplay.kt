@@ -68,9 +68,16 @@ object TwitchChatReplay {
             ChatBadge(set, bo["version"].str ?: "1")
         }.orEmpty()
         val offset = (n["contentOffsetSeconds"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()?.toInt() ?: return null
-        var body = text.toString()
-        val action = body.startsWith("\u0001ACTION ") && body.endsWith("\u0001")
-        if (action) body = body.removePrefix("\u0001ACTION ").removeSuffix("\u0001")
+        // "/me": Twitch schickt die IRC-Form "\u0001ACTION …\u0001" (das Ende fehlt manchmal). Die Steuerzeichen
+        // nie anzeigen – auch nicht in den Stücken, aus denen die Zeile gezeichnet wird (früher standen sie dort noch)
+        val action = text.startsWith("\u0001ACTION ")
+        val body = text.toString().removePrefix("\u0001ACTION ").replace("\u0001", "")
+        val firstText = merged.indexOfFirst { it is ChatPart.Text }
+        val shown = merged.mapIndexedNotNull { i, p ->
+            if (p !is ChatPart.Text) return@mapIndexedNotNull p
+            val t = (if (action && i == firstText) p.text.removePrefix("\u0001ACTION ") else p.text).replace("\u0001", "")
+            t.takeIf { it.isNotEmpty() }?.let { ChatPart.Text(it) }
+        }
         return ReplayMessage(
             offset,
             ChatMessage(
@@ -79,7 +86,7 @@ object TwitchChatReplay {
                 name = c?.get("displayName").str ?: login,
                 color = m["userColor"].str?.takeIf { it.isNotEmpty() },
                 badges = badges,
-                parts = merged,
+                parts = shown,
                 text = body,
                 action = action,
                 time = offset * 1000L,

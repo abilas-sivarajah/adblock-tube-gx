@@ -1,5 +1,12 @@
 package de.abilas.gxtube.ui.screens
 
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
+import de.abilas.gxtube.ui.components.videoCardPlaceholders
+import de.abilas.gxtube.ui.components.fullWidthItem
+import de.abilas.gxtube.ui.components.AdaptiveVideoGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -14,7 +21,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Subscriptions
 import androidx.compose.material3.LinearProgressIndicator
@@ -24,12 +30,10 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -48,7 +52,6 @@ import de.abilas.gxtube.ui.components.Avatar
 import de.abilas.gxtube.ui.components.Chip
 import de.abilas.gxtube.ui.components.CollapsingHeaderLayout
 import de.abilas.gxtube.ui.components.EmptyBox
-import de.abilas.gxtube.ui.components.LoadingBox
 import de.abilas.gxtube.ui.components.PrimaryPill
 import de.abilas.gxtube.ui.components.VideoCard
 import de.abilas.gxtube.ui.theme.Yt
@@ -65,7 +68,7 @@ fun SubscriptionsScreen() {
     val scope = rememberCoroutineScope()
     var filter by rememberSaveable { mutableStateOf(SubFilter.ALL) }
     var pulled by remember { mutableStateOf(false) }
-    val listState = rememberLazyListState()
+    val listState = rememberLazyGridState()
 
     LaunchedEffect(lib.subscriptions.size) {
         SubscriptionFeed.refresh(force = false)
@@ -137,12 +140,12 @@ fun SubscriptionsScreen() {
                 )
             },
         ) {
-            LazyColumn(
+            AdaptiveVideoGrid(
                 state = listState,
                 contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = 80.dp),
                 modifier = Modifier.fillMaxSize(),
-            ) {
-                item(key = "channels") {
+            ) { _ ->
+                fullWidthItem(key = "channels") {
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -180,7 +183,7 @@ fun SubscriptionsScreen() {
                         }
                     }
                 }
-                item(key = "filters") {
+                fullWidthItem(key = "filters") {
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -189,7 +192,7 @@ fun SubscriptionsScreen() {
                     }
                 }
                 if (feed.loading && feed.total > 0) {
-                    item(key = "progress") {
+                    fullWidthItem(key = "progress") {
                         Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                             Text(
                                 "Neue Videos werden geladen … ${feed.done}/${feed.total}",
@@ -205,9 +208,9 @@ fun SubscriptionsScreen() {
                         }
                     }
                 }
-                if (videos.isEmpty() && feed.loading) item { LoadingBox() }
+                if (videos.isEmpty() && feed.loading) videoCardPlaceholders()
                 if (videos.isEmpty() && !feed.loading) {
-                    item {
+                    fullWidthItem {
                         Text(
                             "Keine Videos für diesen Filter.",
                             color = Yt.colors.textSecondary,
@@ -222,7 +225,7 @@ fun SubscriptionsScreen() {
                     VideoCard(v, onClick = { nav.openVideo(v) })
                 }
                 if (feed.failed > 0 && !feed.loading) {
-                    item {
+                    fullWidthItem {
                         Row(Modifier.padding(16.dp)) {
                             Text(
                                 "${feed.failed} Kanäle konnten nicht geladen werden.",

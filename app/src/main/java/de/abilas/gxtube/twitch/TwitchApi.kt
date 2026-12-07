@@ -47,6 +47,31 @@ data class TwitchChannel(
     val banner: String? = null,
 )
 
+/** Ein Termin im Zeitplan eines Kanals. */
+data class TwitchScheduleItem(val id: String, val start: Long, val end: Long?, val title: String, val cancelled: Boolean, val category: TwitchGame?)
+
+/** Letzte Übertragung eines Kanals (für „Zuletzt live …“). */
+data class TwitchLastLive(val startedAt: Long, val title: String, val game: TwitchGame?)
+
+/** Kanal-Panel wie unter dem Stream auf twitch.tv: Bild, Überschrift, Text, Link. */
+data class TwitchPanel(val id: String, val title: String, val text: String, val image: String?, val link: String?)
+
+/** "Über …": Beschreibung, Panels, zuletzt live und die nächsten Termine. */
+data class TwitchAbout(
+    val description: String,
+    val panels: List<TwitchPanel>,
+    val lastLive: TwitchLastLive?,
+    val schedule: List<TwitchScheduleItem>,
+)
+
+/** Art der Videos eines Kanals – wie der Filter auf twitch.tv. */
+enum class TwitchVideoType(val gql: String?, val label: String) {
+    ALL(null, "Alle"),
+    ARCHIVE("ARCHIVE", "Übertragungen"),
+    HIGHLIGHT("HIGHLIGHT", "Highlights"),
+    UPLOAD("UPLOAD", "Uploads"),
+}
+
 data class TwitchHome(val streams: List<VideoItem>, val next: String?, val top: List<VideoItem>, val games: List<TwitchGame>)
 data class TwitchPage<T>(val items: List<T>, val next: String?)
 data class TwitchCategory(val game: TwitchGame, val streams: TwitchPage<VideoItem>)
@@ -155,7 +180,7 @@ object TwitchApi {
 
     // ------------------------------------------------------------ GraphQL
 
-    private const val STREAM = "id title viewersCount createdAt type previewImageURL(width: 640, height: 360) game { id name displayName boxArtURL(width: 72, height: 96) }"
+    private const val STREAM = "id title viewersCount createdAt type previewImageURL(width: 640, height: 360) freeformTags { name } game { id name displayName boxArtURL(width: 72, height: 96) }"
     private const val USER = "id login displayName profileImageURL(width: 70)"
     private const val VIDEO = "id title lengthSeconds viewCount publishedAt broadcastType previewThumbnailURL(width: 640, height: 360) game { name displayName }"
     private const val GAME = "id name displayName viewersCount boxArtURL(width: 188, height: 250)"
@@ -246,6 +271,7 @@ object TwitchApi {
             isLive = true,
             game = g?.displayName,
             gameName = g?.name,
+            tags = (node["freeformTags"] as? JsonArray).orEmpty().mapNotNull { it.obj?.get("name").str?.trim()?.takeIf(String::isNotEmpty) }.distinct().take(6),
         )
     }
 
@@ -500,6 +526,66 @@ object TwitchApi {
         return TwitchChannelPage(c, TwitchPage(videos.edges().mapNotNull { vod(it["node"].obj, u) }, videos.next()))
     }
 
+    /** Videos eines Kanals, nach Art gefiltert, mit Weiterblättern. */
+    suspend fun channelVideos(login: String, type: TwitchVideoType, cursor: String? = null): TwitchPage<VideoItem> {
+        if (!validLogin(login)) throw TwitchException("Ungültiger Kanal")
+        val filter = type.gql?.let { ", type: $it" }.orEmpty()
+        val u = gql(
+            "query(\$login: String!, \$after: Cursor) { user(login: \$login) { $USER" +
+                " videos(first: 30, after: \$after, sort: TIME$filter) { edges { cursor node { $VIDEO } } pageInfo { hasNextPage } } } }",
+            vars("login" to login.lowercase(), "after" to cursor),
+        )["user"].obj ?: throw TwitchException("Kanal nicht gefunden")
+        val videos = u["videos"].obj
+        return TwitchPage(videos.edges().mapNotNull { vod(it["node"].obj, u) }, videos.next())
+    }
+
+    /** "Über …": Beschreibung, Panels, zuletzt live und Zeitplan (eine Abfrage). */
+    suspend fun about(login: String): TwitchAbout {
+        if (!validLogin(login)) throw TwitchException("Ungültiger Kanal")
+        val u = gql(
+            "query(\$login: String!) { user(login: \$login) { id description" +
+                " panels { id type ... on DefaultPanel { title description imageURL linkURL } }" +
+                " lastBroadcast { startedAt title game { id name displayName } }" +
+                " channel { schedule { segments { id startAt endAt title isCancelled categories { id name displayName } } } } } }",
+            vars("login" to login.lowercase()),
+        )["user"].obj ?: throw TwitchException("Kanal nicht gefunden")
+        return aboutFrom(u)
+    }
+
+    /** Antwort von [about] auslesen (eigene Funktion für die Tests). */
+    fun aboutFrom(u: JsonObject, now: Long = System.currentTimeMillis()): TwitchAbout {
+        val https = { url: String? -> url?.takeIf { Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(it) }?.replaceFirst(Regex("^http:", RegexOption.IGNORE_CASE), "https:") }
+        val panels = (u["panels"] as? JsonArray).orEmpty().mapNotNull { el ->
+            val p = el.obj ?: return@mapNotNull null
+            if (p["type"].str != "DEFAULT") return@mapNotNull null
+            TwitchPanel(
+                id = p["id"].str.orEmpty(),
+                title = p["title"].str.orEmpty().trim().take(200),
+                text = p["description"].str.orEmpty().trim().take(3000),
+                image = https(p["imageURL"].str),
+                link = https(p["linkURL"].str),
+            ).takeIf { it.title.isNotEmpty() || it.text.isNotEmpty() || it.image != null }
+        }.take(30)
+        val last = u["lastBroadcast"].obj?.let { b ->
+            time(b["startedAt"].str)?.let { TwitchLastLive(it, b["title"].str.orEmpty(), game(b["game"].obj)) }
+        }
+        val segments = (u["channel"].obj?.get("schedule").obj?.get("segments") as? JsonArray).orEmpty()
+        val schedule = segments.mapNotNull { el ->
+            val sg = el.obj ?: return@mapNotNull null
+            val start = time(sg["startAt"].str) ?: return@mapNotNull null
+            val end = time(sg["endAt"].str)
+            TwitchScheduleItem(
+                id = sg["id"].str.orEmpty(),
+                start = start,
+                end = end,
+                title = sg["title"].str.orEmpty(),
+                cancelled = sg["isCancelled"].str == "true",
+                category = (sg["categories"] as? JsonArray)?.firstOrNull()?.obj?.let { game(it) },
+            )
+        }.filter { (it.end ?: (it.start + 3_600_000)) > now }.sortedBy { it.start }.take(7)
+        return TwitchAbout(u["description"].str.orEmpty().trim().take(1000), panels, last, schedule)
+    }
+
     /** Kanäle mit Live-Status (z. B. die gefolgten). */
     suspend fun users(logins: List<String>): List<TwitchChannel> {
         val list = logins.map { it.lowercase() }.filter { LOGIN.matches(it) }.distinct()
@@ -573,7 +659,8 @@ object TwitchApi {
         "GEOBLOCK" to "Dieser Stream ist in deinem Land nicht verfügbar.",
     )
 
-    fun usherUrl(login: String?, vod: String?, value: String, signature: String): String {
+    /** [enhanced]: auch HEVC und AV1 anfragen (Enhanced Broadcasting, bis 1440p) – ExoPlayer nimmt nur, was das Gerät kann. */
+    fun usherUrl(login: String?, vod: String?, value: String, signature: String, enhanced: Boolean = false): String {
         val base = if (vod != null) "https://usher.ttvnw.net/vod/$vod.m3u8" else "https://usher.ttvnw.net/api/channel/hls/$login.m3u8"
         val params = listOf(
             "allow_source" to "true",
@@ -585,8 +672,9 @@ object TwitchApi {
             "player_backend" to "mediaplayer",
             "playlist_include_framerate" to "true",
             "reassignments_supported" to "true",
-            // Nur H.264: läuft überall, und das schwarze Ersatz-Stück des Werbeblockers ist H.264
-            "supported_codecs" to "avc1",
+            // Standard nur H.264: läuft überall, und das schwarze Ersatz-Stück des Werbeblockers ist H.264 (bei HEVC/AV1
+            // verdeckt er die Werbung stattdessen)
+            "supported_codecs" to if (enhanced) "av1,h265,h264" else "h264",
             "sig" to signature,
             "token" to value,
         )
@@ -594,8 +682,8 @@ object TwitchApi {
     }
 
     /** Wiedergabe-Adresse. Angemeldet zuerst mit Konto (Abo-Streams, Abonnenten ohne Werbung), sonst anonym. */
-    suspend fun playback(id: String): TwitchPlayback {
-        clipSlug(id)?.let { return clipPlayback(it) }
+    suspend fun playback(id: String, maxHeight: Int = 1080): TwitchPlayback {
+        clipSlug(id)?.let { return clipPlayback(it, maxHeight) }
         val (login, vod) = target(id) ?: throw TwitchException("Ungültiger Twitch-Stream")
         val v = vars("isLive" to (vod == null), "login" to (login ?: ""), "isVod" to (vod != null), "vodID" to (vod ?: ""), "playerType" to "site", "platform" to "web")
         var last: Exception? = null
@@ -612,7 +700,7 @@ object TwitchApi {
                     val code = a["forbiddenReasonCode"].str
                     throw TwitchException(FORBIDDEN[code] ?: "Twitch erlaubt die Wiedergabe nicht (${code ?: "gesperrt"})", code, signIn = code == "UNAUTHORIZED_ENTITLEMENTS" && auth?.invoke() == null)
                 }
-                return TwitchPlayback(usherUrl(login, vod, value, sig), vod == null, login, vod, withAuth)
+                return TwitchPlayback(usherUrl(login, vod, value, sig, de.abilas.gxtube.data.Library.settings.twitchEnhanced), vod == null, login, vod, withAuth)
             } catch (e: Exception) {
                 last = e
             }

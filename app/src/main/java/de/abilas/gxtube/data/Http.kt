@@ -16,6 +16,12 @@ object Http {
     /** Gesetzt, wenn eine Extractor-Anfrage mit dem angemeldeten Konto laufen soll (gilt nur für diesen Thread). */
     val withAccount = ThreadLocal<Boolean>()
 
+    /**
+     * Gesetzt, während eine sortierte Kanal-Liste geladen wird: YouTube antwortet auf einen Sortier-Chip mit
+     * "reloadContinuationItemsCommand" (Chip-Leiste + Videos), NewPipe liest nur "appendContinuationItemsAction".
+     */
+    val reloadAsAppend = ThreadLocal<Boolean>()
+
     val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -46,7 +52,10 @@ class NewPipeDownloader : Downloader() {
             if (response.code == 429) {
                 throw ReCaptchaException("reCaptcha Challenge requested", request.url())
             }
-            val text = response.body.string()
+            var text = response.body.string()
+            if (Http.reloadAsAppend.get() == true && request.url().contains("youtubei/v1/browse")) {
+                text = ChannelParse.sortedAsAppend(text)
+            }
             return Response(
                 response.code,
                 response.message,

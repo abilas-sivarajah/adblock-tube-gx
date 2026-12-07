@@ -1,10 +1,11 @@
 package de.abilas.gxtube.ui.screens
 
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,9 +18,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridItemSpanScope
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -28,19 +32,36 @@ import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.PrimaryScrollableTabRow
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
@@ -48,14 +69,20 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
+import de.abilas.gxtube.data.ChannelMeta
 import de.abilas.gxtube.data.ChannelPage
+import de.abilas.gxtube.data.ChannelSort
 import de.abilas.gxtube.data.ChannelTab
 import de.abilas.gxtube.data.Library
 import de.abilas.gxtube.data.ListEntry
 import de.abilas.gxtube.data.YouTubeRepo
 import de.abilas.gxtube.ui.LocalNav
+import de.abilas.gxtube.ui.components.VideoRowPlaceholder
+import de.abilas.gxtube.ui.components.ShortCardPlaceholder
 import de.abilas.gxtube.ui.components.Avatar
 import de.abilas.gxtube.ui.components.BackTopBar
+import de.abilas.gxtube.ui.components.Chip
+import de.abilas.gxtube.ui.components.rememberCollapsingHeader
 import de.abilas.gxtube.ui.components.ErrorBox
 import de.abilas.gxtube.ui.components.LoadMoreEffect
 import de.abilas.gxtube.ui.components.LoadingBox
@@ -69,6 +96,7 @@ import de.abilas.gxtube.ui.shareText
 import de.abilas.gxtube.ui.theme.Yt
 import de.abilas.gxtube.util.Fmt
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 class ChannelViewModel(private val url: String) : ViewModel() {
     var page by mutableStateOf<ChannelPage?>(null)
@@ -76,7 +104,18 @@ class ChannelViewModel(private val url: String) : ViewModel() {
     var error by mutableStateOf<String?>(null)
         private set
     var selected by mutableIntStateOf(0)
+
+    /** @Name, Abonnenten und Videozahl so, wie YouTube sie in der Kopfzeile schreibt. */
+    var meta by mutableStateOf(ChannelMeta())
+        private set
+
+    /** Angebotene Sortierungen je Tab ("Neueste", "Beliebt", "Älteste"). */
+    val sorts = mutableStateMapOf<String, List<ChannelSort>>()
+
+    /** Gewählte Sortierung je Tab; fehlt der Eintrag, gilt YouTubes Standard. */
+    private val sortChoice = mutableStateMapOf<String, Int>()
     private val lists = mutableMapOf<String, PagedList<ListEntry>>()
+    private val extrasRequested = mutableSetOf<String>()
 
     init {
         load()
@@ -92,13 +131,52 @@ class ChannelViewModel(private val url: String) : ViewModel() {
                     if (p.ref.avatar != null && Library.isSubscribed(Library.data.value, p.ref.url)) {
                         Library.setSubscriptionAvatar(p.ref.url, p.ref.avatar)
                     }
+                    // Kopfzeile kommt mit den Sortierungen des Videos-Tabs (eine Anfrage für beides)
+                    loadExtras(p.tabs.firstOrNull { YouTubeRepo.sortable(it.key) }?.key)
                 }
                 .onFailure { error = YouTubeRepo.errorText(it) }
         }
     }
 
-    fun listFor(tab: ChannelTab): PagedList<ListEntry> = lists.getOrPut(tab.key) {
-        PagedList<ListEntry>(viewModelScope) { it.key }.also { l -> l.start { YouTubeRepo.channelTab(tab) } }
+    /** Kopfzeile und Sortierungen eines Tabs nachladen (einmal je Tab; ohne Tab nur die Kopfzeile). */
+    fun loadExtras(tabKey: String?) {
+        val p = page ?: return
+        if (tabKey != null && !YouTubeRepo.sortable(tabKey) && meta != ChannelMeta()) return
+        if (!extrasRequested.add(tabKey ?: "")) return
+        viewModelScope.launch {
+            runCatching { YouTubeRepo.channelExtras(p.ref.url, tabKey) }
+                .onSuccess { (m, s) ->
+                    if (m != ChannelMeta()) meta = m
+                    if (tabKey != null && s.size > 1) sorts[tabKey] = s
+                }
+        }
+    }
+
+    /** Index der angezeigten Sortierung eines Tabs. */
+    fun sortIndex(tab: ChannelTab): Int =
+        sortChoice[tab.key] ?: sorts[tab.key]?.indexOfFirst { it.selected }?.coerceAtLeast(0) ?: 0
+
+    fun chooseSort(tab: ChannelTab, index: Int) {
+        val s = sorts[tab.key]?.getOrNull(index) ?: return
+        if (s.selected) sortChoice.remove(tab.key) else sortChoice[tab.key] = index
+    }
+
+    private fun chosenSort(tab: ChannelTab): ChannelSort? =
+        sortChoice[tab.key]?.let { sorts[tab.key]?.getOrNull(it) }
+
+    /** Schlüssel der Liste, die gerade zu sehen ist (je Tab und Sortierung eine). */
+    fun listKey(tab: ChannelTab): String = tab.key + "|" + chosenSort(tab)?.label.orEmpty()
+
+    fun listFor(tab: ChannelTab): PagedList<ListEntry> {
+        val sort = chosenSort(tab)
+        return lists.getOrPut(listKey(tab)) {
+            PagedList<ListEntry>(viewModelScope) { it.key }.also { l ->
+                l.start {
+                    val ref = page?.ref
+                    if (sort == null || ref == null) YouTubeRepo.channelTab(tab) else YouTubeRepo.channelTabSorted(tab, ref, sort.token)
+                }
+            }
+        }
     }
 }
 
@@ -109,13 +187,6 @@ fun ChannelScreen(url: String) {
     val context = LocalContext.current
     val lib by Library.data.collectAsStateWithLifecycle()
     val page = vm.page
-    val gridState = rememberLazyGridState()
-    val tabs = page?.tabs.orEmpty().filter { lib.settings.shortsEnabled || it.key != "shorts" }
-    val tab = tabs.getOrNull(vm.selected)
-    val list = tab?.let { vm.listFor(it) }
-    var descriptionOpen by androidx.compose.runtime.remember { mutableStateOf(false) }
-
-    LoadMoreEffect(gridState, enabled = list?.hasMore == true) { list?.loadMore() }
 
     Column(Modifier.fillMaxSize()) {
         BackTopBar(page?.ref?.name ?: "") {
@@ -137,139 +208,195 @@ fun ChannelScreen(url: String) {
             }
         }
         val p = page!!
-        val ref = p.ref
-        val subscribed = Library.isSubscribed(lib, ref.url)
+        val tabs = p.tabs.filter { lib.settings.shortsEnabled || it.key != "shorts" }
+        val pager = rememberPagerState(initialPage = vm.selected.coerceIn(0, (tabs.size - 1).coerceAtLeast(0))) { tabs.size }
+        val scope = rememberCoroutineScope()
+        val header = rememberCollapsingHeader()
 
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(3),
-            state = gridState,
-            contentPadding = PaddingValues(bottom = 80.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-            modifier = Modifier.fillMaxSize(),
+        LaunchedEffect(pager, tabs) {
+            snapshotFlow { pager.currentPage }.collect { i ->
+                vm.selected = i
+                tabs.getOrNull(i)?.let { vm.loadExtras(it.key) }
+            }
+        }
+
+        Column(
+            Modifier
+                .fillMaxSize()
+                .nestedScroll(header.connection),
         ) {
-            val full: androidx.compose.foundation.lazy.grid.LazyGridItemSpanScope.() -> GridItemSpan = { GridItemSpan(maxLineSpan) }
-
-            if (p.banner != null) {
-                item(span = { GridItemSpan(maxLineSpan) }, key = "banner") {
-                    AsyncImage(
-                        model = p.banner,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
-                            .fillMaxWidth()
-                            .aspectRatio(6.2f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Yt.colors.chip),
+            Column(header.modifier) {
+                ChannelHeader(p, vm.meta, Library.isSubscribed(lib, p.ref.url))
+            }
+            if (tabs.isEmpty()) {
+                ErrorBox("Dieser Kanal hat keine Inhalte.", onRetry = null)
+                return@Column
+            }
+            PrimaryScrollableTabRow(
+                selectedTabIndex = pager.currentPage,
+                containerColor = Yt.colors.background,
+                contentColor = Yt.colors.text,
+                edgePadding = 8.dp,
+                indicator = {
+                    TabRowDefaults.PrimaryIndicator(
+                        Modifier.tabIndicatorOffset(pager.currentPage, matchContentSize = true),
+                        width = Dp.Unspecified,
+                        color = Yt.colors.text,
+                    )
+                },
+                divider = { HorizontalDivider(color = Yt.colors.divider) },
+            ) {
+                tabs.forEachIndexed { i, t ->
+                    Tab(
+                        selected = i == pager.currentPage,
+                        onClick = { scope.launch { pager.animateScrollToPage(i) } },
+                        selectedContentColor = Yt.colors.text,
+                        unselectedContentColor = Yt.colors.textSecondary,
+                        text = { Text(t.label, fontSize = 15.sp, fontWeight = FontWeight.Medium) },
                     )
                 }
             }
-            item(span = { GridItemSpan(maxLineSpan) }, key = "header") {
-                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Avatar(ref.avatar, ref.name, 72.dp)
-                        Spacer(Modifier.width(16.dp))
-                        Column(Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    ref.name,
-                                    fontSize = 22.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Yt.colors.text,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                )
-                                if (ref.verified) VerifiedIcon()
-                            }
-                            Text(
-                                Fmt.subscribers(ref.subscriberCount),
-                                fontSize = 13.sp,
-                                color = Yt.colors.textSecondary,
-                            )
-                        }
-                    }
-                    if (!ref.description.isNullOrBlank()) {
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            ref.description,
-                            fontSize = 13.sp,
-                            color = Yt.colors.textSecondary,
-                            maxLines = if (descriptionOpen) Int.MAX_VALUE else 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.clickable { descriptionOpen = !descriptionOpen },
-                        )
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    SubscribeButton(subscribed, modifier = Modifier.fillMaxWidth()) {
-                        Library.toggleSubscription(ref.url, ref.name, ref.avatar)
-                    }
-                }
+            HorizontalPager(
+                state = pager,
+                key = { tabs[it].key },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) { i ->
+                ChannelTabPage(vm, tabs[i], lib.settings.shortsEnabled)
             }
-            item(span = full, key = "tabs") {
-                Column {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 8.dp),
-                    ) {
-                        tabs.forEachIndexed { i, t ->
-                            Column(
-                                Modifier
-                                    .clickable { vm.selected = i }
-                                    .padding(horizontal = 12.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                Text(
-                                    t.label,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (i == vm.selected) Yt.colors.text else Yt.colors.textSecondary,
-                                    modifier = Modifier.padding(vertical = 12.dp),
-                                )
-                                Box(
-                                    Modifier
-                                        .height(2.dp)
-                                        .width(40.dp)
-                                        .background(if (i == vm.selected) Yt.colors.text else androidx.compose.ui.graphics.Color.Transparent),
-                                )
-                            }
-                        }
-                    }
-                    HorizontalDivider(color = Yt.colors.divider)
-                }
-            }
+        }
+    }
+}
 
-            if (list != null) {
-                val entries = list.items.filter {
-                    lib.settings.shortsEnabled || !(it is ListEntry.Video && it.video.looksLikeShort)
+@Composable
+private fun ChannelHeader(p: ChannelPage, meta: ChannelMeta, subscribed: Boolean) {
+    val ref = p.ref
+    var descriptionOpen by rememberSaveable { mutableStateOf(false) }
+    if (p.banner != null) {
+        AsyncImage(
+            model = p.banner,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .fillMaxWidth()
+                .aspectRatio(6.2f)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Yt.colors.chip),
+        )
+    }
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Avatar(ref.avatar, ref.name, 72.dp)
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        ref.name,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Yt.colors.text,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (ref.verified) VerifiedIcon()
                 }
-                val shortsTab = tab?.key == "shorts"
-                items(
-                    entries,
-                    key = { "e-" + it.key },
-                    span = { e ->
-                        if (shortsTab && e is ListEntry.Video) GridItemSpan(1) else GridItemSpan(maxLineSpan)
-                    },
-                ) { e ->
-                    when (e) {
-                        is ListEntry.Video -> if (shortsTab) {
-                            ShortCard(e.video.copy(isShort = true), onClick = { nav.openVideo(e.video.copy(isShort = true)) })
-                        } else {
-                            VideoRow(e.video, onClick = { nav.openVideo(e.video) })
-                        }
-                        is ListEntry.Playlist -> PlaylistRow(e.playlist, onClick = { nav.openPlaylist(e.playlist.url) })
-                        is ListEntry.Channel -> Unit
-                    }
+                meta.handle?.let {
+                    Text(it, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Yt.colors.text, maxLines = 1)
                 }
-                if (list.loading) item(span = full) { LoadingBox() }
-                if (!list.loading && entries.isEmpty()) {
-                    item(span = full) {
-                        ErrorBox(list.error ?: "Hier gibt es nichts.", onRetry = if (list.error != null) ({ list.reload(false) }) else null)
-                    }
+                Text(
+                    Fmt.joinDot(meta.subscribers ?: Fmt.subscribers(ref.subscriberCount), meta.videos),
+                    fontSize = 13.sp,
+                    color = Yt.colors.textSecondary,
+                    maxLines = 2,
+                )
+            }
+        }
+        if (!ref.description.isNullOrBlank()) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                ref.description,
+                fontSize = 13.sp,
+                color = Yt.colors.textSecondary,
+                maxLines = if (descriptionOpen) Int.MAX_VALUE else 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.clickable { descriptionOpen = !descriptionOpen },
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        SubscribeButton(subscribed, modifier = Modifier.fillMaxWidth()) {
+            Library.toggleSubscription(ref.url, ref.name, ref.avatar)
+        }
+    }
+}
+
+@Composable
+private fun ChannelTabPage(vm: ChannelViewModel, tab: ChannelTab, shortsEnabled: Boolean) {
+    val nav = LocalNav.current
+    val list = vm.listFor(tab)
+    val sorts = vm.sorts[tab.key].orEmpty()
+    val shortsTab = tab.key == "shorts"
+    // Je Sortierung eine eigene Scroll-Position (bleibt beim Wechseln der Tabs und Zurückkehren erhalten)
+    val grid = rememberSaveable(vm.listKey(tab), saver = LazyGridState.Saver) { LazyGridState() }
+    val full: LazyGridItemSpanScope.() -> GridItemSpan = { GridItemSpan(maxLineSpan) }
+
+    LoadMoreEffect(grid, enabled = list.hasMore) { list.loadMore() }
+
+    LazyVerticalGrid(
+        columns = if (shortsTab) GridCells.Adaptive(110.dp) else GridCells.Adaptive(360.dp),
+        state = grid,
+        contentPadding = if (shortsTab) PaddingValues(start = 12.dp, end = 12.dp, bottom = 80.dp) else PaddingValues(bottom = 80.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (shortsTab) 6.dp else 0.dp),
+        verticalArrangement = Arrangement.spacedBy(if (shortsTab) 6.dp else 0.dp),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        if (sorts.isNotEmpty()) {
+            item(span = full, key = "sorts") {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = if (shortsTab) 0.dp else 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val current = vm.sortIndex(tab)
+                    sorts.forEachIndexed { i, s -> Chip(s.label, i == current, onClick = { vm.chooseSort(tab, i) }) }
                 }
+            }
+        } else {
+            item(span = full, key = "top") { Spacer(Modifier.height(6.dp)) }
+        }
+        val entries = list.items.filter { shortsEnabled || !(it is ListEntry.Video && it.video.looksLikeShort) }
+        items(
+            entries,
+            key = { "e-" + it.key },
+            span = { e -> if (shortsTab && e is ListEntry.Video) GridItemSpan(1) else GridItemSpan(maxLineSpan) },
+        ) { e ->
+            when (e) {
+                is ListEntry.Video -> if (shortsTab) {
+                    ShortCard(e.video.copy(isShort = true), onClick = { nav.openVideo(e.video.copy(isShort = true)) })
+                } else {
+                    VideoRow(e.video, onClick = { nav.openVideo(e.video) }, showChannel = false)
+                }
+                is ListEntry.Playlist -> PlaylistRow(e.playlist, onClick = { nav.openPlaylist(e.playlist.url) })
+                is ListEntry.Channel -> Unit
+            }
+        }
+        if (list.loading && entries.isEmpty()) {
+            // Erstes Laden: graue Platzhalter in der Form der Liste
+            if (shortsTab) {
+                items(9, key = { "ph-$it" }) { ShortCardPlaceholder() }
+            } else {
+                items(6, key = { "ph-$it" }, span = { GridItemSpan(maxLineSpan) }) { VideoRowPlaceholder() }
+            }
+        } else if (list.loading) {
+            item(span = full, key = "loading") { LoadingBox() }
+        }
+        if (!list.loading && entries.isEmpty()) {
+            item(span = full, key = "empty") {
+                ErrorBox(list.error ?: "Hier gibt es nichts.", onRetry = if (list.error != null) ({ list.reload(false) }) else null)
             }
         }
     }

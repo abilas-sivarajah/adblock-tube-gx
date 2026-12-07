@@ -169,8 +169,11 @@ fun TwitchWatchDetails(n: NowPlaying) {
         }
         when {
             n.isLive && login != null && lib.settings.twitchChat -> ChatPanel(login, Modifier.weight(1f))
-            n.isLive -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                PillButton("Chat einblenden", null, { Library.updateSettings { it.copy(twitchChat = true) } })
+            n.isLive -> Column(Modifier.weight(1f).fillMaxWidth()) {
+                ChannelEventBanners(Modifier.padding(top = 4.dp))
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    PillButton("Chat einblenden", null, { Library.updateSettings { it.copy(twitchChat = true) } })
+                }
             }
             vod != null && login != null && vodTab == 0 -> ChatReplayPanel(vod, login, n.twitch?.userId, Modifier.weight(1f))
             login != null -> MoreVods(login, v.id, Modifier.weight(1f))

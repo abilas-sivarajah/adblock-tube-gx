@@ -1,5 +1,12 @@
 package de.abilas.gxtube.ui.screens
 
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
+import de.abilas.gxtube.ui.components.videoCardPlaceholders
+import de.abilas.gxtube.ui.components.fullWidthItem
+import de.abilas.gxtube.ui.components.AdaptiveVideoGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -12,11 +19,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -24,9 +28,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ColorFilter
@@ -99,7 +101,7 @@ class HomeViewModel : ViewModel() {
 @Composable
 fun HomeScreen(vm: HomeViewModel = viewModel()) {
     val nav = LocalNav.current
-    val listState = rememberLazyListState()
+    val listState = rememberLazyGridState()
     val shorts by ShortsFeed.items.collectAsStateWithLifecycle()
     val lib by Library.data.collectAsStateWithLifecycle()
     val videos = vm.list.items.filter { it.id !in lib.hidden }.filterShorts(lib.settings.shortsEnabled)
@@ -140,30 +142,35 @@ fun HomeScreen(vm: HomeViewModel = viewModel()) {
                 )
             },
         ) {
-            LazyColumn(
+            AdaptiveVideoGrid(
                 state = listState,
                 contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = 80.dp),
                 modifier = Modifier.fillMaxSize(),
-            ) {
+            ) { columns ->
                 when {
-                    videos.isEmpty() && vm.list.loading -> item { LoadingBox(Modifier.padding(top = 80.dp)) }
+                    videos.isEmpty() && vm.list.loading -> videoCardPlaceholders()
                     videos.isEmpty() && vm.list.error != null ->
-                        item { ErrorBox(vm.list.error.orEmpty(), onRetry = { vm.list.reload(false) }) }
-                    videos.isEmpty() -> item {
+                        fullWidthItem { ErrorBox(vm.list.error.orEmpty(), onRetry = { vm.list.reload(false) }) }
+                    videos.isEmpty() -> fullWidthItem {
                         ErrorBox("Hier ist gerade nichts. Zieh nach unten zum Aktualisieren.", onRetry = { vm.list.reload(false) })
                     }
                 }
-                itemsIndexed(videos, key = { _, v -> v.id }) { index, video ->
-                    VideoCard(video, onClick = { nav.openVideo(video) })
-                    if (index == 1 && vm.category == null && lib.settings.shortsEnabled && lib.settings.shortsOnHome && shorts.isNotEmpty()) {
+                // Shorts-Regal nach den ersten zwei Videos (Handy) bzw. nach der ersten Reihe (Raster)
+                val shelf = vm.category == null && lib.settings.shortsEnabled && lib.settings.shortsOnHome && shorts.isNotEmpty()
+                val shelfAt = if (columns == 1) 2 else columns
+                val head = if (shelf) videos.take(shelfAt) else videos
+                items(head, key = { it.id }) { video -> VideoCard(video, onClick = { nav.openVideo(video) }) }
+                if (shelf && videos.size >= shelfAt) {
+                    fullWidthItem(key = "shorts-shelf") {
                         ShortsShelf(shorts.take(12)) { short ->
                             ShortsLaunch.start.value = short
                             nav.openVideo(short)
                         }
                     }
+                    items(videos.drop(shelfAt), key = { it.id }) { video -> VideoCard(video, onClick = { nav.openVideo(video) }) }
                 }
                 if (videos.isNotEmpty() && vm.list.loading && !vm.list.refreshing) {
-                    item { LoadingBox() }
+                    fullWidthItem(key = "loading-more") { LoadingBox() }
                 }
             }
         }
