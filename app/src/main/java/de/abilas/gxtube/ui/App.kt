@@ -1,5 +1,16 @@
 package de.abilas.gxtube.ui
 
+import androidx.compose.runtime.getValue
+import androidx.navigation.NavBackStackEntry
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.ui.graphics.Color
+import androidx.compose.animation.animateColorAsState
 import android.content.res.Configuration
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
@@ -38,7 +49,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -237,7 +247,15 @@ private fun SystemBars(darkIcons: Boolean, hidden: Boolean) {
 
 @Composable
 private fun AppNavHost(navController: androidx.navigation.NavHostController) {
-    NavHost(navController = navController, startDestination = Routes.HOME) {
+    NavHost(
+        navController = navController,
+        startDestination = Routes.HOME,
+        // Tabs: kurzes Überblenden. Neue Seiten: leicht von rechts herein, die alte rückt etwas nach links.
+        enterTransition = { if (isTabSwitch()) fadeIn(tween(160)) else fadeIn(tween(220)) + slideInHorizontally(tween(280, easing = FastOutSlowInEasing)) { it / 10 } },
+        exitTransition = { if (isTabSwitch()) fadeOut(tween(110)) else fadeOut(tween(200)) + slideOutHorizontally(tween(280, easing = FastOutSlowInEasing)) { -it / 20 } },
+        popEnterTransition = { if (isTabSwitch()) fadeIn(tween(160)) else fadeIn(tween(220)) + slideInHorizontally(tween(280, easing = FastOutSlowInEasing)) { -it / 20 } },
+        popExitTransition = { if (isTabSwitch()) fadeOut(tween(110)) else fadeOut(tween(200)) + slideOutHorizontally(tween(280, easing = FastOutSlowInEasing)) { it / 10 } },
+    ) {
         // Startseite und Abos: YouTube oder Twitch, je nach Umschalter oben
         composable(Routes.HOME) { if (twitchMode()) TwitchHomeScreen() else HomeScreen() }
         composable(Routes.SHORTS) { ShortsScreen() }
@@ -275,6 +293,12 @@ private fun AppNavHost(navController: androidx.navigation.NavHostController) {
     }
 }
 
+private val TAB_ROUTES = setOf(Routes.HOME, Routes.SHORTS, Routes.SUBSCRIPTIONS, Routes.YOU)
+
+/** Wechsel zwischen den Tabs unten (statt eine Seite tiefer oder zurück). */
+private fun AnimatedContentTransitionScope<NavBackStackEntry>.isTabSwitch(): Boolean =
+    initialState.destination.route in TAB_ROUTES && targetState.destination.route in TAB_ROUTES
+
 /** Umschalter oben auf Twitch? (Der Navigationsgraph bleibt gleich, nur die Seite wechselt.) */
 @Composable
 private fun twitchMode(): Boolean {
@@ -285,32 +309,40 @@ private fun twitchMode(): Boolean {
 @Composable
 private fun BottomBar(route: String?, shortsEnabled: Boolean, twitch: Boolean, onSelect: (String) -> Unit) {
     val c = Yt.colors
-    Column(Modifier.background(c.background)) {
-        HorizontalDivider(color = c.divider, thickness = 0.5.dp)
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .height(BottomBarHeight),
-        ) {
-            BottomItem("Startseite", route == Routes.HOME,
-                rememberVectorPainter(Icons.Filled.Home), rememberVectorPainter(Icons.Outlined.Home)) { onSelect(Routes.HOME) }
-            if (shortsEnabled && !twitch) {
-                BottomItem("Shorts", route == Routes.SHORTS,
-                    painterResource(R.drawable.ic_shorts_filled), painterResource(R.drawable.ic_shorts)) { onSelect(Routes.SHORTS) }
+    // Auf Shorts schwarz wie in der YouTube-App – egal ob helles oder dunkles Design
+    val dark = route == Routes.SHORTS
+    val background by animateColorAsState(if (dark) Color.Black else c.background, label = "bottomBar")
+    val content by animateColorAsState(if (dark) Color.White else c.text, label = "bottomBarContent")
+    CompositionLocalProvider(LocalBottomBarContent provides content) {
+        Column(Modifier.background(background)) {
+            HorizontalDivider(color = if (dark) Color(0xFF272727) else c.divider, thickness = 0.5.dp)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(BottomBarHeight),
+            ) {
+                BottomItem("Startseite", route == Routes.HOME,
+                    rememberVectorPainter(Icons.Filled.Home), rememberVectorPainter(Icons.Outlined.Home)) { onSelect(Routes.HOME) }
+                if (shortsEnabled && !twitch) {
+                    BottomItem("Shorts", route == Routes.SHORTS,
+                        painterResource(R.drawable.ic_shorts_filled), painterResource(R.drawable.ic_shorts)) { onSelect(Routes.SHORTS) }
+                }
+                if (twitch) {
+                    BottomItem("Folge ich", route == Routes.SUBSCRIPTIONS,
+                        rememberVectorPainter(Icons.Filled.Favorite), rememberVectorPainter(Icons.Outlined.FavoriteBorder)) { onSelect(Routes.SUBSCRIPTIONS) }
+                } else {
+                    BottomItem("Abos", route == Routes.SUBSCRIPTIONS,
+                        rememberVectorPainter(Icons.Filled.Subscriptions), rememberVectorPainter(Icons.Outlined.Subscriptions)) { onSelect(Routes.SUBSCRIPTIONS) }
+                }
+                BottomItem("Du", route == Routes.YOU,
+                    rememberVectorPainter(Icons.Filled.AccountCircle), rememberVectorPainter(Icons.Outlined.AccountCircle)) { onSelect(Routes.YOU) }
             }
-            if (twitch) {
-                BottomItem("Folge ich", route == Routes.SUBSCRIPTIONS,
-                    rememberVectorPainter(Icons.Filled.Favorite), rememberVectorPainter(Icons.Outlined.FavoriteBorder)) { onSelect(Routes.SUBSCRIPTIONS) }
-            } else {
-                BottomItem("Abos", route == Routes.SUBSCRIPTIONS,
-                    rememberVectorPainter(Icons.Filled.Subscriptions), rememberVectorPainter(Icons.Outlined.Subscriptions)) { onSelect(Routes.SUBSCRIPTIONS) }
-            }
-            BottomItem("Du", route == Routes.YOU,
-                rememberVectorPainter(Icons.Filled.AccountCircle), rememberVectorPainter(Icons.Outlined.AccountCircle)) { onSelect(Routes.YOU) }
+            Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
         }
-        Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
     }
 }
+
+private val LocalBottomBarContent = androidx.compose.runtime.compositionLocalOf { Color.Unspecified }
 
 @Composable
 private fun androidx.compose.foundation.layout.RowScope.BottomItem(
@@ -335,9 +367,9 @@ private fun androidx.compose.foundation.layout.RowScope.BottomItem(
         Icon(
             painter = if (selected) selectedIcon else icon,
             contentDescription = label,
-            tint = Yt.colors.text,
+            tint = LocalBottomBarContent.current,
             modifier = Modifier.size(24.dp),
         )
-        Text(label, fontSize = 10.sp, color = Yt.colors.text, lineHeight = 12.sp)
+        Text(label, fontSize = 10.sp, color = LocalBottomBarContent.current, lineHeight = 12.sp)
     }
 }

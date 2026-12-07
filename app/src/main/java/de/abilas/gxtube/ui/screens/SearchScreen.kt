@@ -1,5 +1,13 @@
 package de.abilas.gxtube.ui.screens
 
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
+import de.abilas.gxtube.ui.components.videoCardPlaceholders
+import de.abilas.gxtube.ui.components.fullWidthItem
+import de.abilas.gxtube.ui.components.AdaptiveVideoGrid
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -17,7 +25,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -33,10 +40,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -134,7 +139,7 @@ fun SearchScreen(initial: String) {
     val focus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     var focused by remember { mutableStateOf(false) }
-    val listState = rememberLazyListState()
+    val listState = rememberLazyGridState()
     val editing = focused && (vm.submitted == null || vm.field.text != vm.submitted)
 
     LaunchedEffect(Unit) { if (vm.submitted == null) focus.requestFocus() }
@@ -226,9 +231,9 @@ fun SearchScreen(initial: String) {
             items(SearchFilter.entries.toList()) { f -> Chip(f.label, vm.filter == f, { vm.select(f) }) }
         }
 
-        LazyColumn(state = listState, contentPadding = PaddingValues(bottom = 80.dp), modifier = Modifier.fillMaxSize()) {
+        AdaptiveVideoGrid(state = listState, contentPadding = PaddingValues(bottom = 80.dp), modifier = Modifier.fillMaxSize()) {
             vm.correction?.let { c ->
-                item(key = "correction") {
+                fullWidthItem(key = "correction") {
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -244,20 +249,21 @@ fun SearchScreen(initial: String) {
                 lib.settings.shortsEnabled || !(it is ListEntry.Video && it.video.looksLikeShort)
             }
             when {
-                entries.isEmpty() && vm.results.loading -> item { LoadingBox(Modifier.padding(top = 48.dp)) }
+                entries.isEmpty() && vm.results.loading -> videoCardPlaceholders()
                 entries.isEmpty() && vm.results.error != null ->
-                    item { ErrorBox(vm.results.error.orEmpty(), onRetry = { vm.submitted?.let { vm.submit(it) } }) }
+                    fullWidthItem { ErrorBox(vm.results.error.orEmpty(), onRetry = { vm.submitted?.let { vm.submit(it) } }) }
                 entries.isEmpty() && vm.submitted != null ->
-                    item { ErrorBox("Keine Ergebnisse für \"${vm.submitted}\".", null) }
+                    fullWidthItem { ErrorBox("Keine Ergebnisse für „${vm.submitted}“.", null) }
             }
-            items(entries, key = { it.key }) { e ->
+            // Videos füllen das Raster, Kanäle und Playlists stehen über die ganze Breite
+            items(entries, key = { it.key }, span = { e -> GridItemSpan(if (e is ListEntry.Video) 1 else maxLineSpan) }) { e ->
                 when (e) {
                     is ListEntry.Video -> VideoCard(e.video, onClick = { nav.openVideo(e.video) })
                     is ListEntry.Channel -> ChannelRow(e.channel, onClick = { nav.openChannel(e.channel.url) })
                     is ListEntry.Playlist -> PlaylistRow(e.playlist, onClick = { nav.openPlaylist(e.playlist.url) })
                 }
             }
-            if (entries.isNotEmpty() && vm.results.loading) item { LoadingBox() }
+            if (entries.isNotEmpty() && vm.results.loading) fullWidthItem(key = "loading-more") { LoadingBox() }
         }
     }
 }

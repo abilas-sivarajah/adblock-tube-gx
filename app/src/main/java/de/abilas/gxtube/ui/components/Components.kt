@@ -1,5 +1,13 @@
 package de.abilas.gxtube.ui.components
 
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -34,8 +42,6 @@ import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -46,11 +52,9 @@ import de.abilas.gxtube.data.DeArrow
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -229,8 +233,9 @@ fun VideoCard(
             .fillMaxWidth()
             .clickable(onClick = onClick),
     ) {
-        Thumbnail(video, Modifier.fillMaxWidth())
-        Row(Modifier.padding(start = 12.dp, top = 12.dp, bottom = 20.dp)) {
+        val inGrid = LocalCardInGrid.current
+        Thumbnail(video, Modifier.fillMaxWidth(), corner = if (inGrid) 12.dp else 0.dp)
+        Row(Modifier.padding(start = if (inGrid) 0.dp else 12.dp, top = 12.dp, bottom = 20.dp)) {
             Avatar(
                 url = video.channelAvatar,
                 name = video.channelName,
@@ -275,6 +280,7 @@ fun VideoRow(
     modifier: Modifier = Modifier,
     extraMenu: List<MenuAction> = emptyList(),
     index: Int? = null,
+    showChannel: Boolean = true,
 ) {
     Row(
         modifier
@@ -306,12 +312,12 @@ fun VideoRow(
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(4.dp))
-            Text(video.channelName, style = MetaStyle, color = Yt.colors.textSecondary, maxLines = 1)
+            if (showChannel) Text(video.channelName, style = MetaStyle, color = Yt.colors.textSecondary, maxLines = 1)
             Text(
                 Fmt.joinDot(Fmt.views(video.viewCount), Fmt.ago(video.uploadedAt, video.uploadedText)),
                 style = MetaStyle,
                 color = Yt.colors.textSecondary,
-                maxLines = 1,
+                maxLines = 2,
             )
         }
         VideoMenuButton(video, extraMenu, Modifier.padding(top = 0.dp))
@@ -468,48 +474,76 @@ fun VerifiedIcon() {
 data class MenuAction(val label: String, val icon: ImageVector, val onClick: () -> Unit)
 
 @Composable
-fun VideoMenuButton(video: VideoItem, extra: List<MenuAction> = emptyList(), modifier: Modifier = Modifier) {
+fun VideoMenuButton(
+    video: VideoItem,
+    extra: List<MenuAction> = emptyList(),
+    modifier: Modifier = Modifier,
+    tint: Color = Yt.colors.text,
+    iconSize: Dp = 20.dp,
+) {
     var open by remember { mutableStateOf(false) }
+    IconButton(onClick = { open = true }, modifier = modifier) {
+        Icon(Icons.Filled.MoreVert, contentDescription = "Optionen", tint = tint, modifier = Modifier.size(iconSize))
+    }
+    if (open) VideoMenuSheet(video, extra, onDismiss = { open = false })
+}
+
+/** Aktionen zu einem Video als Blatt von unten – wie in der YouTube-App. */
+@Composable
+fun VideoMenuSheet(video: VideoItem, extra: List<MenuAction> = emptyList(), onDismiss: () -> Unit) {
     val context = LocalContext.current
     val nav = LocalNav.current
     val lib by Library.data.collectAsStateWithLifecycle()
     val inLater = Library.isInWatchLater(lib, video.id)
     val castConnection by Cast.connection.collectAsStateWithLifecycle()
-    Box(modifier) {
-        IconButton(onClick = { open = true }) {
-            Icon(Icons.Filled.MoreVert, contentDescription = "Optionen", tint = Yt.colors.text, modifier = Modifier.size(20.dp))
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val actions = buildList {
+        // Beim Streamen: wie in der YouTube-App in die Warteschlange am PC
+        if (castConnection is CastConnection.Connected && !video.isLive) {
+            add(MenuAction("Als Nächstes abspielen", Icons.AutoMirrored.Outlined.PlaylistPlay) { Cast.add(video, next = true) })
+            add(MenuAction("Zur Warteschlange hinzufügen", Icons.AutoMirrored.Outlined.QueueMusic) { Cast.add(video, next = false) })
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            val actions = buildList {
-                // Beim Streamen: wie in der YouTube-App in die Warteschlange am PC
-                if (castConnection is CastConnection.Connected && !video.isLive) {
-                    add(MenuAction("Als Nächstes abspielen", Icons.AutoMirrored.Outlined.PlaylistPlay) { Cast.add(video, next = true) })
-                    add(MenuAction("Zur Warteschlange hinzufügen", Icons.AutoMirrored.Outlined.QueueMusic) { Cast.add(video, next = false) })
-                }
-                add(
-                    MenuAction(
-                        if (inLater) "Aus \"Später ansehen\" entfernen" else "Zu \"Später ansehen\" hinzufügen",
-                        Icons.Outlined.Schedule,
-                    ) { Library.toggleWatchLater(video) },
-                )
-                add(MenuAction("Teilen", Icons.Outlined.Share) { shareText(context, video.shareUrl) })
-                if (!video.channelUrl.isNullOrBlank()) {
-                    add(MenuAction("Zum Kanal", Icons.Outlined.Person) { nav.openChannel(video.channelUrl) })
-                }
-                addAll(extra)
-                if (extra.none { it.icon == Icons.Outlined.Delete }) {
-                    add(MenuAction("Kein Interesse", Icons.Outlined.Block) { Library.hide(video) })
-                }
-            }
+        add(
+            MenuAction(
+                if (inLater) "Aus „Später ansehen“ entfernen" else "In „Später ansehen“ speichern",
+                Icons.Outlined.Schedule,
+            ) { Library.toggleWatchLater(video) },
+        )
+        add(MenuAction("Teilen", Icons.Outlined.Share) { shareText(context, video.shareUrl) })
+        if (!video.channelUrl.isNullOrBlank()) {
+            add(MenuAction("Zum Kanal", Icons.Outlined.Person) { nav.openChannel(video.channelUrl) })
+        }
+        addAll(extra)
+        if (extra.none { it.icon == Icons.Outlined.Delete || it.icon == Icons.Outlined.Block }) {
+            add(MenuAction("Kein Interesse", Icons.Outlined.Block) { Library.hide(video) })
+        }
+    }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Yt.colors.card,
+        contentWindowInsets = { WindowInsets(0) },
+    ) {
+        Column(Modifier.navigationBarsPadding().padding(bottom = 8.dp)) {
             actions.forEach { a ->
-                DropdownMenuItem(
-                    text = { Text(a.label) },
-                    leadingIcon = { Icon(a.icon, null) },
-                    onClick = {
-                        open = false
-                        a.onClick()
-                    },
-                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            // Erst schließen, dann ausführen (Navigation soll nicht unter dem Blatt passieren)
+                            scope.launch { sheetState.hide() }.invokeOnCompletion {
+                                onDismiss()
+                                a.onClick()
+                            }
+                        }
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(a.icon, null, tint = Yt.colors.text, modifier = Modifier.size(24.dp))
+                    Spacer(Modifier.width(20.dp))
+                    Text(a.label, color = Yt.colors.text, fontSize = 15.sp)
+                }
             }
         }
     }

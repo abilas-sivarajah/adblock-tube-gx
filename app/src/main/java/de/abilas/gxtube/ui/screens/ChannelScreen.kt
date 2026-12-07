@@ -1,5 +1,7 @@
 package de.abilas.gxtube.ui.screens
 
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -37,7 +39,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -45,7 +46,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +77,8 @@ import de.abilas.gxtube.data.Library
 import de.abilas.gxtube.data.ListEntry
 import de.abilas.gxtube.data.YouTubeRepo
 import de.abilas.gxtube.ui.LocalNav
+import de.abilas.gxtube.ui.components.VideoRowPlaceholder
+import de.abilas.gxtube.ui.components.ShortCardPlaceholder
 import de.abilas.gxtube.ui.components.Avatar
 import de.abilas.gxtube.ui.components.BackTopBar
 import de.abilas.gxtube.ui.components.Chip
@@ -409,13 +411,22 @@ private fun ChannelTabPage(vm: ChannelViewModel, tab: ChannelTab, shortsEnabled:
                 is ListEntry.Video -> if (shortsTab) {
                     ShortCard(e.video.copy(isShort = true), onClick = { nav.openVideo(e.video.copy(isShort = true)) })
                 } else {
-                    VideoRow(e.video, onClick = { nav.openVideo(e.video) })
+                    VideoRow(e.video, onClick = { nav.openVideo(e.video) }, showChannel = false)
                 }
                 is ListEntry.Playlist -> PlaylistRow(e.playlist, onClick = { nav.openPlaylist(e.playlist.url) })
                 is ListEntry.Channel -> Unit
             }
         }
-        if (list.loading) item(span = full, key = "loading") { LoadingBox() }
+        if (list.loading && entries.isEmpty()) {
+            // Erstes Laden: graue Platzhalter in der Form der Liste
+            if (shortsTab) {
+                items(9, key = { "ph-$it" }) { ShortCardPlaceholder() }
+            } else {
+                items(6, key = { "ph-$it" }, span = { GridItemSpan(maxLineSpan) }) { VideoRowPlaceholder() }
+            }
+        } else if (list.loading) {
+            item(span = full, key = "loading") { LoadingBox() }
+        }
         if (!list.loading && entries.isEmpty()) {
             item(span = full, key = "empty") {
                 ErrorBox(list.error ?: "Hier gibt es nichts.", onRetry = if (list.error != null) ({ list.reload(false) }) else null)
