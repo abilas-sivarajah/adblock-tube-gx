@@ -309,6 +309,8 @@ fun ChatPanel(login: String, modifier: Modifier = Modifier, onClose: (() -> Unit
 
     Column(modifier.fillMaxWidth()) {
         ChatHeader(state, canSend, room, onClose)
+        // Raid, Vorhersage, Umfrage, angepinnte Nachricht
+        ChannelEventBanners()
         Box(Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 6.dp)) {
                 items(messages, key = { it.id }) { m ->

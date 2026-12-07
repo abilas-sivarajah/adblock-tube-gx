@@ -12,6 +12,7 @@ import de.abilas.gxtube.data.NewPipeDownloader
 import de.abilas.gxtube.data.SubscriptionFeed
 import de.abilas.gxtube.player.PlayerController
 import de.abilas.gxtube.twitch.TwitchAccount
+import de.abilas.gxtube.twitch.TwitchEvents
 import de.abilas.gxtube.twitch.TwitchPlayer
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.localization.ContentCountry
@@ -28,6 +29,7 @@ class GxTubeApp : Application(), SingletonImageLoader.Factory {
         SubscriptionFeed.init(this)
         applyRegion()
         PlayerController.init(this)
+        TwitchEvents.init()
         Cast.init(this)
     }
 

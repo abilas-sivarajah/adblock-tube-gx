@@ -189,4 +189,22 @@ class OnlineSmokeTest {
             }
         }
     }
+
+    @Test
+    fun twitchChannelEvents() = runBlocking {
+        val streams = runBlocking { de.abilas.gxtube.twitch.TwitchApi.home("de") }.streams.take(8)
+        for (s in streams) {
+            val login = s.twitchLogin ?: continue
+            report("Twitch-Ereignisse $login") {
+                val (pred, pin) = runBlocking { de.abilas.gxtube.twitch.TwitchEvents.current(null, login) }
+                "Vorhersage: ${pred?.let { "${it.title} (${it.status}, ${it.outcomes.joinToString { o -> "${o.title} ${o.points}" }})" }}, angepinnt: ${pin?.let { "${it.sender}: ${it.text.take(40)}" }}"
+            }
+        }
+        // Auch über die Kanal-ID (wenn der Login fehlt)
+        report("Twitch-Ereignisse per ID") {
+            val id = runBlocking { de.abilas.gxtube.twitch.TwitchApi.users(listOf("montanablack88")) }.first().userId
+            val r = runBlocking { de.abilas.gxtube.twitch.TwitchEvents.current(id, null) }
+            "ID $id → Vorhersage ${r.first?.title}, angepinnt ${r.second?.text?.take(30)}"
+        }
+    }
 }
