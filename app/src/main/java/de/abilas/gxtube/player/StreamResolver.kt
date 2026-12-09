@@ -78,7 +78,15 @@ object StreamResolver {
         val ladder: List<Int> = emptyList(),
         /** Tonspuren in der Quelle: audioTrackId ("" = die einzige) → Nummer ihres AdaptationSets */
         val audioSets: Map<String, Int> = emptyMap(),
+        /**
+         * Quelle ist das HLS-/DASH-Manifest von YouTube (Notlösung, siehe [manifestSource]): Qualitätsstufen und
+         * Bildformat stehen erst fest, wenn ExoPlayer das Manifest gelesen hat.
+         */
+        val manifest: Boolean = false,
     )
+
+    /** YouTube hat zu diesem Video nichts geliefert, was sich abspielen lässt. */
+    class NoPlayableStreamsException(message: String) : IllegalStateException(message)
 
     /** Höchstens so viele Untertitel kommen in die Quelle (geladen wird ohnehin nur der gewählte). */
     private const val MAX_CAPTION_TRACKS = 60
@@ -178,10 +186,17 @@ object StreamResolver {
             ?: Regex("p(\\d+)").find(v.resolution.orEmpty())?.groupValues?.get(1)?.toIntOrNull()
             ?: 30
 
-    private fun usable(s: Stream) = s.isUrl &&
-        (s.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP ||
-            (s.deliveryMethod == DeliveryMethod.DASH && s.itagItem != null) ||
-            s.deliveryMethod == DeliveryMethod.HLS)
+    /**
+     * Spuren, aus denen sich eine Quelle bauen lässt. OTF-Spuren (manche Videos, v. a. frisch hochgeladene) und
+     * Spuren beendeter Livestreams kommen als DASH mit isUrl = false – ihr Inhalt ist trotzdem die Adresse, aus der
+     * NewPipes Manifest-Erzeuger das DASH-Manifest bauen (siehe [sourceFor]). Früher fielen sie hier heraus, und
+     * solche Videos endeten mit "Keine abspielbaren Streams gefunden".
+     */
+    private fun usable(s: Stream) = when (s.deliveryMethod) {
+        DeliveryMethod.PROGRESSIVE_HTTP, DeliveryMethod.HLS -> s.isUrl
+        DeliveryMethod.DASH -> s.itagItem != null && !s.content.isNullOrEmpty()
+        else -> false
+    }
 
     // ------------------------------------------------------------ Auswahl
 
@@ -292,7 +307,8 @@ object StreamResolver {
      * Quelle für ExoPlayer. [adaptive]: alle Qualitäten eines Codecs in einem Manifest (ExoPlayer wählt nach
      * Leitung, höchstens [maxHeight], oder fest – siehe [QualityTarget]) und alle Tonspuren; sonst genau eine
      * Qualität bis [maxHeight] mit der Tonspur [audioTrack]. [captions]: alle Untertitel als zusätzliche Spuren
-     * (geladen wird nur die gewählte).
+     * (geladen wird nur die gewählte). [forceManifest]: gleich das HLS-Manifest von YouTube nehmen (wenn YouTube die
+     * einzelnen Spuren ablehnt, siehe PlayerController.handleError).
      */
     fun resolve(
         context: Context,
@@ -302,8 +318,11 @@ object StreamResolver {
         adaptive: Boolean = false,
         captions: List<CaptionTrack> = emptyList(),
         audioTrack: String? = null,
+        forceManifest: Boolean = false,
     ): Resolved {
-        val r = resolveMain(context, info, maxHeight, item, adaptive, audioTrack)
+        val r = if (forceManifest) {
+            manifestSource(info, item) ?: resolveMain(context, info, maxHeight, item, adaptive, audioTrack)
+        } else resolveMain(context, info, maxHeight, item, adaptive, audioTrack)
         if (captions.isEmpty() || r.isLive) return r
         val durationUs = if (info.duration > 0) info.duration * 1_000_000L else C.TIME_UNSET
         val subs = captions.take(MAX_CAPTION_TRACKS).map { subtitleSource(it, durationUs) }
@@ -353,31 +372,80 @@ object StreamResolver {
         val useSplit = videoOnly != null && audio != null &&
             (muxed == null || heightOf(videoOnly) > heightOf(muxed))
 
-        return when {
-            useSplit -> {
-                val v = videoOnly!!
-                val a = audio!!
-                val abr = if (adaptive) runCatching { adaptiveSource(context, info, v, item) }
-                    .onFailure { Log.w(TAG, "Automatische Qualität nicht möglich, nehme eine feste", it) }
-                    .getOrNull() else null
-                if (abr != null) {
-                    Resolved(
-                        abr.source, heightOf(v), v.width, options, isLive = false, adaptive = true,
-                        ladder = abr.heights, audioSets = abr.audioSets,
-                    )
-                } else {
-                    Resolved(
-                        MergingMediaSource(true, sourceFor(context, v, info, item), sourceFor(context, a, info, item)),
-                        heightOf(v), v.width, options, isLive = false,
-                    )
+        return try {
+            when {
+                useSplit -> {
+                    val v = videoOnly!!
+                    val a = audio!!
+                    val abr = if (adaptive) runCatching { adaptiveSource(context, info, v, item) }
+                        .onFailure { Log.w(TAG, "Automatische Qualität nicht möglich, nehme eine feste", it) }
+                        .getOrNull() else null
+                    if (abr != null) {
+                        Resolved(
+                            abr.source, heightOf(v), v.width, options, isLive = false, adaptive = true,
+                            ladder = abr.heights, audioSets = abr.audioSets,
+                        )
+                    } else {
+                        Resolved(
+                            MergingMediaSource(true, sourceFor(context, v, info, item), sourceFor(context, a, info, item)),
+                            heightOf(v), v.width, options, isLive = false,
+                        )
+                    }
+                }
+                muxed != null -> Resolved(
+                    sourceFor(context, muxed, info, item), heightOf(muxed), muxed.width, options, isLive = false,
+                )
+                // Kein Bild, nur Ton – aber YouTube hat ein Manifest mit Bild: lieber das
+                manifestUrl(info) != null -> manifestSource(info, item)!!
+                audio != null -> Resolved(sourceFor(context, audio, info, item), 0, 0, options, isLive = false)
+                else -> {
+                    Log.w(TAG, "Keine abspielbaren Streams für ${info.id}: ${info.videoStreams.size} kombiniert, " +
+                        "${info.videoOnlyStreams.size} nur Video, ${info.audioStreams.size} Ton; Fehler: ${info.errors}")
+                    throw NoPlayableStreamsException("Keine abspielbaren Streams gefunden")
                 }
             }
-            muxed != null -> Resolved(
-                sourceFor(context, muxed, info, item), heightOf(muxed), muxed.width, options, isLive = false,
-            )
-            audio != null -> Resolved(sourceFor(context, audio, info, item), 0, 0, options, isLive = false)
-            else -> throw IllegalStateException("Keine abspielbaren Streams gefunden")
+        } catch (e: Exception) {
+            // Quelle aus den einzelnen Spuren ließ sich nicht bauen (z. B. DASH-Manifest einer OTF-Spur oder eines
+            // beendeten Livestreams): dann das Manifest von YouTube
+            if (e is NoPlayableStreamsException) throw e
+            Log.w(TAG, "Quelle aus einzelnen Spuren fehlgeschlagen (${info.id})", e)
+            manifestSource(info, item) ?: throw e
         }
+    }
+
+    /** Hat YouTube ein HLS- oder DASH-Manifest geschickt (Notlösung, siehe [manifestSource])? */
+    fun hasManifest(info: StreamInfo): Boolean = manifestUrl(info) != null
+
+    /**
+     * Lässt sich aus [info] überhaupt etwas abspielen (einzelne Spuren oder Manifest)? Ohne die Quelle zu bauen –
+     * sonst fragt PlayerController YouTube ein zweites Mal.
+     */
+    fun playable(info: StreamInfo): Boolean = hasManifest(info) ||
+        (info.streamType != StreamType.LIVE_STREAM && info.streamType != StreamType.AUDIO_LIVE_STREAM &&
+            (info.audioStreams.any { usable(it) } || info.videoStreams.any { usable(it) }))
+
+    private fun manifestUrl(info: StreamInfo): String? =
+        info.hlsUrl?.takeIf { it.isNotEmpty() } ?: info.dashMpdUrl?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Notlösung für normale Videos: das HLS-Manifest (bzw. DASH-Manifest), das YouTube zusätzlich zu den einzelnen
+     * Spuren schickt. Manchmal liefert YouTube nur das Manifest – keine einzelnen Spuren, oder nur welche, die NewPipe
+     * nicht lesen kann. Früher kam dann "Keine abspielbaren Streams gefunden". Das Manifest enthält alle Qualitäten
+     * (ExoPlayer wählt nach Leitung) und den Ton; dieselbe Art Manifest nutzen schon die Livestreams.
+     */
+    private fun manifestSource(info: StreamInfo, item: MediaItem): Resolved? {
+        val hls = info.hlsUrl
+        val dash = info.dashMpdUrl
+        val source = when {
+            !hls.isNullOrEmpty() -> HlsMediaSource.Factory(liveDataSource)
+                .setAllowChunklessPreparation(true)
+                .createMediaSource(item.buildUpon().setUri(hls).setMimeType(MimeTypes.APPLICATION_M3U8).build())
+            !dash.isNullOrEmpty() -> DashMediaSource.Factory(liveDataSource)
+                .createMediaSource(item.buildUpon().setUri(dash).setMimeType(MimeTypes.APPLICATION_MPD).build())
+            else -> return null
+        }
+        Log.i(TAG, "Spiele ${info.id} über das ${if (!hls.isNullOrEmpty()) "HLS" else "DASH"}-Manifest von YouTube")
+        return Resolved(source, 0, 0, emptyList(), isLive = false, adaptive = true, manifest = true)
     }
 
     // ------------------------------------------------------------ Automatische Qualität
@@ -493,9 +561,15 @@ object StreamResolver {
                 }
             }
             DeliveryMethod.DASH -> {
-                val mpd = YoutubeOtfDashManifestCreator.fromOtfStreamingUrl(
-                    stream.content, requireNotNull(itag), info.duration,
-                )
+                // Bei normalen Videos sind DASH-Spuren OTF-Spuren, bei beendeten Livestreams die Aufzeichnung
+                val i = requireNotNull(itag)
+                val mpd = if (info.streamType == StreamType.POST_LIVE_STREAM) {
+                    YoutubePostLiveStreamDvrDashManifestCreator.fromPostLiveStreamDvrStreamingUrl(
+                        stream.content, i, i.targetDurationSec, info.duration,
+                    )
+                } else {
+                    YoutubeOtfDashManifestCreator.fromOtfStreamingUrl(stream.content, i, info.duration)
+                }
                 dashSource(context, mpd, stream, streamItem)
             }
             DeliveryMethod.HLS -> HlsMediaSource.Factory(

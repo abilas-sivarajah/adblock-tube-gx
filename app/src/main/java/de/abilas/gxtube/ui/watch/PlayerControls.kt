@@ -934,7 +934,7 @@ fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
                         onDismiss()
                     }
                 }
-                if (now.options.isEmpty()) item { SheetRow(null, "Automatisch (Live)") { onDismiss() } }
+                if (now.options.isEmpty()) item { SheetRow(null, if (now.isLive) "Automatisch (Live)" else "Automatisch") { onDismiss() } }
             }
             "captions" -> LazyColumn(Modifier.padding(bottom = 24.dp)) {
                 item {

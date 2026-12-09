@@ -26,6 +26,8 @@ class OnlineSmokeTest {
     fun setUp() {
         assumeTrue(System.getenv("GXTUBE_ONLINE_TESTS") == "1")
         NewPipe.init(NewPipeDownloader.instance, Localization("de", "DE"), ContentCountry("DE"))
+        // Wie in der App (GxTubeApp.applyRegion): ohne liefert YouTube in der EU keine Mixe
+        YoutubeParsingHelper.setConsentAccepted(true)
     }
 
     private fun report(name: String, block: () -> String) {
@@ -153,6 +155,25 @@ class OnlineSmokeTest {
             val first = sorted?.items?.firstOrNull() as? de.abilas.gxtube.data.ListEntry.Video
             "Chips ${sorts.map { it.label + (if (it.selected) "*" else "") }}; nach '${sorts.getOrNull(1)?.label}': ${sorted?.items?.size} Einträge, " +
                 "erstes ${first?.video?.title} (${first?.video?.viewCount} Aufrufe), weitere: ${sorted?.loadMore != null}"
+        }
+    }
+
+    /** Playlists eines Kanals und ein Mix ("Mix – …") – Mixe brauchen in der EU das Cookie-Einverständnis. */
+    @Test
+    fun playlistsAndMixes() = runBlocking {
+        val channel = "https://www.youtube.com/channel/UCLA_DiR1FfKNvjuUpBHmylQ"
+        report("Kanal-Playlist") {
+            val page = runBlocking { YouTubeRepo.channel(channel) }
+            val tab = page.tabs.first { it.key == "playlists" }
+            val pl = runBlocking { YouTubeRepo.channelTab(tab) }.items.filterIsInstance<ListEntry.Playlist>().firstOrNull()
+                ?: return@report "keine Playlist im Tab"
+            val p = runBlocking { YouTubeRepo.playlist(pl.playlist.url) }
+            "\"${p.ref.name}\" (${pl.playlist.url}): ${p.videos.items.size} Videos, ${p.ref.count} laut YouTube, weitere: ${p.videos.loadMore != null}"
+        }
+        report("Mix") {
+            val video = runBlocking { YouTubeRepo.channelVideos(channel) }.firstOrNull() ?: return@report "kein Video"
+            val p = runBlocking { YouTubeRepo.playlist("https://www.youtube.com/watch?v=${video.id}&list=RD${video.id}") }
+            "\"${p.ref.name}\": ${p.videos.items.size} Videos, weitere: ${p.videos.loadMore != null}"
         }
     }
 

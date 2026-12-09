@@ -173,6 +173,13 @@ object PlayerController {
     private var sourceLadder: List<Int> = emptyList()
     /** Tonspuren der aktuellen Quelle: audioTrackId → AdaptationSet (leer = nur durch Neuladen). */
     private var sourceAudioSets: Map<String, Int> = emptyMap()
+    /** Aktuelle Quelle ist das HLS-/DASH-Manifest von YouTube (Notlösung, siehe StreamResolver.manifestSource). */
+    private var sourceIsManifest = false
+    /**
+     * Video, bei dem YouTube die einzelnen Spuren auch nach frischem Laden abgelehnt hat – es läuft (auch nach
+     * erneutem Laden) über das Manifest.
+     */
+    private var manifestVideo: String? = null
 
     private val _speed = MutableStateFlow(1f)
     val speed: StateFlow<Float> = _speed.asStateFlow()
@@ -257,7 +264,7 @@ object PlayerController {
                 // Gewählte Untertitel und Tonspur genau festlegen, sobald die Spuren der Quelle bekannt sind
                 val n = _now.value ?: return
                 if (n.video.isTwitch || _remote.value || tracks.isEmpty) return
-                if (n.isLive) updateLiveOptions(tracks)
+                if (n.isLive || sourceIsManifest) updateLiveOptions(tracks)
                 val overrides = player.trackSelectionParameters.overrides.keys
                 captionChoice?.let { c -> if (overrides.none { it.type == C.TRACK_TYPE_TEXT }) applyCaptionSelection(c) }
                 if (audioChoice != null && overrides.none { it.type == C.TRACK_TYPE_AUDIO }) applyAudioSelection()
@@ -266,6 +273,11 @@ object PlayerController {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 // Automatische Qualität: anzeigen, was gerade wirklich läuft
                 val n = _now.value ?: return
+                // Quelle aus dem Manifest: Das Bildformat steht erst jetzt fest (z. B. Hochkant-Videos)
+                if (sourceIsManifest && !n.video.isTwitch && videoSize.width > 0 && videoSize.height > 0) {
+                    val aspect = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
+                    if (kotlin.math.abs(aspect - n.aspect) > 0.01f) _now.update { it?.copy(aspect = aspect) }
+                }
                 if (!n.autoQuality || n.video.isTwitch || videoSize.height <= 0) return
                 val f = player.videoFormat ?: return
                 val h = listOf(f.height, f.width).firstOrNull { c -> n.options.any { it.height == c } } ?: f.height
@@ -352,8 +364,10 @@ object PlayerController {
             captionChoice = null
             audioChoice = null
         }
+        if (manifestVideo != video.id) manifestVideo = null
         sourceLadder = emptyList()
         sourceAudioSets = emptyMap()
+        sourceIsManifest = false
         player.stop()
         player.clearMediaItems()
         player.repeatMode = if (shorts) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
@@ -379,7 +393,13 @@ object PlayerController {
             val settings0 = Library.settings
             val sponsorJob = if (!shorts && settings0.sponsorBlock) async { SponsorBlock.info(video.id, settings0.sponsorCategories) } else null
             try {
-                val info = streamInfo(video.url)
+                var info = streamInfo(video.url)
+                // Manchmal schickt YouTube nichts Abspielbares (weder einzelne Spuren noch ein Manifest) – beim
+                // zweiten Abruf klappt es meist
+                if (!StreamResolver.playable(info)) {
+                    Log.w(TAG, "Keine abspielbaren Streams für ${video.id}, frage YouTube erneut")
+                    info = YouTubeRepo.stream(video.url)
+                }
                 val enriched = enrich(video, info)
                 val related = YouTubeRepo.relatedOf(info)
                 val live = info.streamType == StreamType.LIVE_STREAM || info.streamType == StreamType.AUDIO_LIVE_STREAM
@@ -396,12 +416,16 @@ object PlayerController {
                 // Alle Qualitäten, Tonspuren und Untertitel in eine Quelle – gewechselt wird dann ohne Neuladen
                 QualityTarget.set(qualityOverride ?: 0, cap)
                 val resolved = withContext(Dispatchers.Default) {
-                    StreamResolver.resolve(app, info, maxHeight, item, adaptive = true, captions = captions, audioTrack = audioChoice)
+                    StreamResolver.resolve(
+                        app, info, maxHeight, item, adaptive = true, captions = captions, audioTrack = audioChoice,
+                        forceManifest = manifestVideo == video.id,
+                    )
                 }
                 val resume = if (live) 0L else startMs ?: resumePosition(enriched.id, info.duration * 1000)
 
                 sourceLadder = resolved.ladder
                 sourceAudioSets = resolved.audioSets
+                sourceIsManifest = resolved.manifest
                 if (live) player.setMediaSource(resolved.source, true)
                 else player.setMediaSource(resolved.source, resume)
                 applyCaptionSelection(caption)
@@ -710,13 +734,18 @@ object PlayerController {
         maxHeight: Int,
         adaptive: Boolean,
         error: String,
+        forceManifest: Boolean = sourceIsManifest,
+        failed: (() -> Unit)? = null,
         done: (StreamResolver.Resolved) -> Unit,
     ) {
         qualityJob?.cancel()
         qualityJob = scope.launch {
             try {
                 val resolved = withContext(Dispatchers.Default) {
-                    StreamResolver.resolve(app, info, maxHeight, mediaItem(n.video), adaptive = adaptive, captions = n.captions, audioTrack = audioChoice)
+                    StreamResolver.resolve(
+                        app, info, maxHeight, mediaItem(n.video), adaptive = adaptive, captions = n.captions,
+                        audioTrack = audioChoice, forceManifest = forceManifest,
+                    )
                 }
                 // Inzwischen ein anderes Video oder auf den PC gewechselt: nichts mehr ersetzen
                 if (_now.value?.video?.id != n.video.id || _remote.value) return@launch
@@ -725,6 +754,7 @@ object PlayerController {
                 val wasPlaying = player.playWhenReady
                 sourceLadder = resolved.ladder
                 sourceAudioSets = resolved.audioSets
+                sourceIsManifest = resolved.manifest
                 player.setMediaSource(resolved.source, pos)
                 applyCaptionSelection(captionChoice)
                 applyAudioSelection()
@@ -736,14 +766,14 @@ object PlayerController {
                 throw e
             } catch (t: Throwable) {
                 Log.w(TAG, error, t)
-                _messages.tryEmit(error)
+                if (failed != null) failed() else _messages.tryEmit(error)
             }
         }
     }
 
     /**
-     * YouTube-Live: Die Qualitätsstufen stehen erst fest, wenn ExoPlayer die Master-Playlist gelesen hat – dann
-     * wie bei Videos zur Auswahl anbieten (Wechsel ohne Neuladen über [QualityTarget]).
+     * YouTube-Live und Videos über das Manifest (Notlösung): Die Qualitätsstufen stehen erst fest, wenn ExoPlayer die
+     * Master-Playlist gelesen hat – dann wie bei Videos zur Auswahl anbieten (Wechsel ohne Neuladen über [QualityTarget]).
      */
     private fun updateLiveOptions(tracks: Tracks) {
         val n = _now.value ?: return
@@ -911,6 +941,24 @@ object PlayerController {
             retriedVideo = n.video.id
             retriedAt = now
             load(n.video, player.currentPosition.takeIf { it > 0 }, _mode.value == PlayerMode.SHORTS, n.queue)
+            return
+        }
+        // Frisch geladen und YouTube lehnt die einzelnen Spuren weiter ab (z. B. HTTP 403): über das HLS-Manifest
+        // weiterspielen, das YouTube zusätzlich schickt – einmal pro Video
+        val info = n.info
+        if (http != null && !n.video.isTwitch && !n.isLive && !sourceIsManifest && manifestVideo != n.video.id &&
+            info != null && StreamResolver.hasManifest(info)
+        ) {
+            Log.w(TAG, "YouTube lehnt die Spuren von ${n.video.id} ab (HTTP ${http.responseCode}), nehme das Manifest")
+            manifestVideo = n.video.id
+            val maxHeight = qualityOverride ?: preferredHeight(_mode.value == PlayerMode.SHORTS)
+            val refused = "YouTube hat den Stream abgelehnt (HTTP ${http.responseCode})."
+            rebuildSource(
+                n, info, maxHeight, adaptive = true, error = refused, forceManifest = true,
+                failed = { _now.update { it?.copy(error = refused) } },
+            ) { r ->
+                _now.update { it?.copy(error = null, height = r.height, autoQuality = qualityOverride == null) }
+            }
             return
         }
         val text = when {

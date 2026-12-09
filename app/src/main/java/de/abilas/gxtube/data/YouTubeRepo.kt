@@ -1,5 +1,7 @@
 package de.abilas.gxtube.data
 
+import android.util.Log
+import de.abilas.gxtube.player.StreamResolver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -25,6 +27,7 @@ import org.schabi.newpipe.extractor.exceptions.AgeRestrictedContentException
 import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException
 import org.schabi.newpipe.extractor.exceptions.GeographicRestrictionException
 import org.schabi.newpipe.extractor.exceptions.PaidContentException
+import org.schabi.newpipe.extractor.exceptions.ParsingException
 import org.schabi.newpipe.extractor.exceptions.PrivateContentException
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
@@ -32,6 +35,7 @@ import org.schabi.newpipe.extractor.exceptions.YoutubeMusicPremiumContentExcepti
 import org.schabi.newpipe.extractor.feed.FeedInfo
 import org.schabi.newpipe.extractor.kiosk.KioskInfo
 import org.schabi.newpipe.extractor.linkhandler.ListLinkHandler
+import org.schabi.newpipe.extractor.playlist.PlaylistExtractor
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import org.schabi.newpipe.extractor.stream.Description
 import org.schabi.newpipe.extractor.stream.StreamInfo
@@ -115,7 +119,12 @@ object YouTubeRepo {
 
     suspend fun stream(url: String): StreamInfo = io {
         try {
-            StreamInfo.getInfo(service, url)
+            try {
+                StreamInfo.getInfo(service, url)
+            } catch (e: StreamInfo.StreamExtractException) {
+                // YouTube hat gar keinen Stream geschickt – kommt vor und klappt beim zweiten Mal meist
+                StreamInfo.getInfo(service, url)
+            }
         } catch (e: SignInConfirmNotBotException) {
             // YouTube hält das Netz gerade für einen Bot – mit Konto klappt es meist trotzdem
             if (!Account.loggedIn) throw e
@@ -381,7 +390,18 @@ object YouTubeRepo {
     // ---------------------------------------------------------------- Playlist
 
     suspend fun playlist(url: String): PlaylistPage = io {
-        val info = PlaylistInfo.getInfo(service, url)
+        val extractor = service.getPlaylistExtractor(url)
+        extractor.fetchPage()
+        val info = try {
+            PlaylistInfo.getInfo(extractor)
+        } catch (e: ParsingException) {
+            // Gelöscht, privat …: so melden
+            if (e is ContentNotAvailableException) throw e
+            // Sonst meist der Name: Im neuen Playlist-Layout von YouTube (das nur manche Playlists bekommen) findet
+            // NewPipe ihn nicht und bricht ab – obwohl die Videos da sind
+            Log.w("YouTubeRepo", "Playlist-Infos unvollständig ($url), lade ohne", e)
+            return@io playlistWithoutInfo(extractor, url)
+        }
         val ref = PlaylistRef(
             url = info.url,
             name = info.name.orEmpty(),
@@ -397,6 +417,40 @@ object YouTubeRepo {
             },
         )
     }
+
+    /** Playlist direkt aus dem Extractor, jedes Feld für sich (Name notfalls über eine eigene Abfrage). */
+    private fun playlistWithoutInfo(extractor: PlaylistExtractor, url: String): PlaylistPage {
+        val name = runCatching { extractor.name }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: playlistTitle(extractor.id)
+            ?: "Playlist"
+        val first = extractor.initialPage
+        val ref = PlaylistRef(
+            url = runCatching { extractor.url }.getOrNull() ?: url,
+            name = name,
+            thumbnail = runCatching { extractor.thumbnails.bestUrl() }.getOrNull(),
+            uploader = runCatching { extractor.uploaderName }.getOrNull()?.takeIf { it.isNotBlank() },
+            count = runCatching { extractor.streamCount }.getOrDefault(-1L),
+        )
+        return PlaylistPage(
+            ref = ref,
+            uploaderAvatar = runCatching { extractor.uploaderAvatars.bestUrl(160) }.getOrNull(),
+            videos = paged(first.items, first.nextPage, { it.toVideoItem() }) { page ->
+                PlaylistInfo.getMoreItems(service, url, page)
+            },
+        )
+    }
+
+    /** Titel einer Playlist aus YouTubes Seitendaten – altes und neues Layout. */
+    private fun playlistTitle(id: String): String? = runCatching {
+        val json = innertube("browse") { it.value("browseId", "VL$id") }
+        val header = json.getObject("header")
+        listOf(
+            YoutubeParsingHelper.getTextFromObject(header.getObject("playlistHeaderRenderer").getObject("title")),
+            header.getObject("pageHeaderRenderer").getString("pageTitle"),
+            json.getObject("metadata").getObject("playlistMetadataRenderer").getString("title"),
+            json.getObject("microformat").getObject("microformatDataRenderer").getString("title"),
+        ).firstOrNull { !it.isNullOrBlank() }
+    }.getOrNull()
 
     // ---------------------------------------------------------------- Abos importieren
 
@@ -462,7 +516,13 @@ object YouTubeRepo {
         is YoutubeMusicPremiumContentException -> "Nur mit YouTube Music Premium verfügbar."
         is PaidContentException -> "Dieses Video ist kostenpflichtig oder nur für Kanalmitglieder."
         is PrivateContentException -> "Dieses Video ist privat."
-        is ContentNotAvailableException -> "Video nicht verfügbar." + (t.message?.let { "\n$it" } ?: "")
+        is ContentNotAvailableException -> when {
+            t.message.orEmpty().contains("playlist", ignoreCase = true) ->
+                "Playlist nicht verfügbar – sie ist privat, gelöscht oder nur mit Anmeldung sichtbar."
+            else -> "Video nicht verfügbar." + (t.message?.let { "\n$it" } ?: "")
+        }
+        is StreamInfo.StreamExtractException, is StreamResolver.NoPlayableStreamsException ->
+            "YouTube hat für dieses Video gerade keine abspielbaren Streams geschickt. Bitte erneut versuchen."
         is IOException -> "Keine Verbindung zu YouTube. Bitte Internet prüfen."
         else -> t.cause?.takeIf { it !== t }?.let { errorText(it) }
             ?: ("Fehler: " + (t.message ?: t.javaClass.simpleName))

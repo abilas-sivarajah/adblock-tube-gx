@@ -15,6 +15,7 @@ import de.abilas.gxtube.twitch.TwitchAccount
 import de.abilas.gxtube.twitch.TwitchEvents
 import de.abilas.gxtube.twitch.TwitchPlayer
 import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
 
@@ -47,6 +48,9 @@ class GxTubeApp : Application(), SingletonImageLoader.Factory {
                 Localization(s.language, s.country),
                 ContentCountry(s.country),
             )
+            // Cookie-Einverständnis wie nach "Cookies anpassen" auf youtube.com (SOCS=CAISAiAD) statt "alles
+            // abgelehnt": Ohne liefert YouTube in der EU keine Mixe ("Mix – …") und manche YouTube-Music-Playlists
+            YoutubeParsingHelper.setConsentAccepted(true)
         }
     }
 }
