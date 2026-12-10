@@ -478,6 +478,11 @@ class TwitchAdSkipTest {
         tw.ads += "picture-by-picture"
         tw.head++
         refresh(ab)
+        // Die hängende Anfrage läuft im Hintergrund – unter Last kommt sie erst jetzt beim Server an (sonst ein
+        // wackliger Test: "expected 1 but was null")
+        val until = System.nanoTime() + 2_000_000_000L
+        while (tw.fetched["autoplay"] == null && System.nanoTime() < until) Thread.sleep(10)
+        Thread.sleep(100)
         assertEquals(1, tw.fetched["autoplay"])
     }
 

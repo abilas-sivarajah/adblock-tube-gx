@@ -170,9 +170,9 @@ class OnlineSmokeTest {
             val p = runBlocking { YouTubeRepo.playlist(pl.playlist.url) }
             "\"${p.ref.name}\" (${pl.playlist.url}): ${p.videos.items.size} Videos, ${p.ref.count} laut YouTube, weitere: ${p.videos.loadMore != null}"
         }
+        // Mix zu einem Musikvideo (zu Dokus wie denen der NASA legt YouTube oft keinen Mix an)
         report("Mix") {
-            val video = runBlocking { YouTubeRepo.channelVideos(channel) }.firstOrNull() ?: return@report "kein Video"
-            val p = runBlocking { YouTubeRepo.playlist("https://www.youtube.com/watch?v=${video.id}&list=RD${video.id}") }
+            val p = runBlocking { YouTubeRepo.playlist("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ") }
             "\"${p.ref.name}\": ${p.videos.items.size} Videos, weitere: ${p.videos.loadMore != null}"
         }
     }

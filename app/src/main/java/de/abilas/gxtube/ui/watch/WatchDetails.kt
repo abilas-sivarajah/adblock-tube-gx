@@ -110,6 +110,7 @@ import de.abilas.gxtube.ui.components.brandedTitle
 import de.abilas.gxtube.ui.rememberLinkListener
 import de.abilas.gxtube.ui.shareText
 import de.abilas.gxtube.ui.theme.Yt
+import de.abilas.gxtube.ui.plainText
 import de.abilas.gxtube.ui.toAnnotated
 import de.abilas.gxtube.util.Fmt
 import kotlinx.coroutines.CoroutineScope
@@ -799,7 +800,7 @@ private fun CommentsTeaser(state: CommentsState, onOpen: () -> Unit) {
                 Avatar(first.avatar, first.author, 24.dp)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    first.text.content().replace(Regex("<[^>]*>"), " ").replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'"),
+                    first.text.plainText(),
                     fontSize = 13.sp,
                     color = Yt.colors.text,
                     maxLines = 2,

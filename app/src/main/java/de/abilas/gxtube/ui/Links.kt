@@ -49,6 +49,18 @@ fun rememberLinkListener(): LinkInteractionListener {
     }
 }
 
+/**
+ * Reiner Text, z. B. für die Kommentar-Vorschau unter dem Video: HTML-Tags weg, alle Entities aufgelöst
+ * (früher stand dort "&nbsp;" im Text), Zeilenumbrüche und Leerraum zu einem Leerzeichen.
+ */
+fun Description.plainText(): String {
+    val text = when (type()) {
+        Description.Type.HTML -> AnnotatedString.fromHtml(content()).text
+        else -> content()
+    }
+    return text.replace('\u00A0', ' ').replace(Regex("\\s+"), " ").trim()
+}
+
 fun Description.toAnnotated(linkColor: Color, listener: LinkInteractionListener?): AnnotatedString {
     val text = content()
     return when (type()) {
