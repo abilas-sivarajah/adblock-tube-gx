@@ -106,8 +106,9 @@ Protokoll: [PROTOCOL.md](https://github.com/abilas-sivarajah/adblock-tube-gx-des
   bekommt sie eine neue Geräte-ID. Player-Typen (Stand 12/2026): `channel_home_live`, `dashboard`, `mobile_feed`
   (Android), `popout`, `site` (Android-App, iOS), `mobile_web`, TV-App, `frontpage`, `embed` und die 360p-Brücken.
 - **Werbefreier Proxy (Notlösung):** Zeigt Twitch in *allen* eigenen Sitzungen Werbung, fragt GX Tube als letzte
-  Möglichkeit einen Playlist-Proxy in einem Land ohne Twitch-Werbung (Standard: luminous.dev und cdn-perfprod.com,
-  eigene Adressen möglich). Auch ein **HTTP-Proxy** geht: `httpproxy://[user:pass@]host:port` (z. B. TTV LOL PRO v2
+  Möglichkeit einen Playlist-Proxy in einem Land ohne Twitch-Werbung (Standard: luminous.dev, eigene Adressen
+  möglich). Es gewinnt der erste Proxy, dessen Playlist *gerade keine Werbung* hat; einer mit Werbung pausiert allein,
+  die anderen übernehmen sofort. Kam schon ein schwarzes Bild, wird der Proxy gleich bei der nächsten Abfrage mitgefragt. Auch ein **HTTP-Proxy** geht: `httpproxy://[user:pass@]host:port` (z. B. TTV LOL PRO v2
   oder ein eigener) – über ihn laufen das anonyme Token, die Master- und jede Media-Playlist. Über einen Proxy laufen
   **nur die Playlists** – das Video, dein Konto, Cookies und Geräte-IDs nie; er sieht aber, welchen Kanal du schaust.
   Einstellbar unter Einstellungen → Twitch: **Als Notlösung** (Standard), **Immer** oder **Aus**.

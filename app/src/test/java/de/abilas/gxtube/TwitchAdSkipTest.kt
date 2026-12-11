@@ -74,10 +74,12 @@ class TwitchAdSkipTest {
         var clearAfterSpoofMs = 0L
         /** Beginn der Werbung laut Markierung */
         var adStart = T0
-        /** Playlist-Proxys: Adresse -> "ok" | "ads" | "fail" | "evil" (Playlist mit fremden Adressen) */
+        /** Playlist-Proxys: Adresse -> "ok" | "ok:<Sitzung>" | "ads" | "fail" | "evil" (Playlist mit fremden Adressen) */
         val proxies = ConcurrentHashMap<String, String>()
         /** Anfragen an Proxys: Adresse und Kopfzeilen */
         val proxyCalls = ArrayList<Pair<String, Map<String, String>>>()
+        /** Wann die Proxys gefragt wurden */
+        val proxyCallTimes = ArrayList<Long>()
         var usherCalls = 0
 
         fun playlist(session: String): String {
@@ -124,8 +126,13 @@ class TwitchAdSkipTest {
                 return@Interceptor answer(code, text)
             }
             proxies.keys.firstOrNull { url.startsWith(it) }?.let { base ->
-                synchronized(proxyCalls) { proxyCalls += url to headers }
-                return@Interceptor when (proxies[base]) {
+                synchronized(proxyCalls) {
+                    proxyCalls += url to headers
+                    proxyCallTimes += System.currentTimeMillis()
+                }
+                val how = proxies[base].orEmpty()
+                if (how.startsWith("ok:")) return@Interceptor answer(200, master(how.removePrefix("ok:"))) // eigene Sitzung je Proxy
+                return@Interceptor when (how) {
                     "fail" -> answer(502, "nope")
                     "evil" -> answer(200, master("proxy").replace("https://video-weaver.example.hls.ttvnw.net", "https://evil.example"))
                     "ads" -> answer(200, master("proxyads"))
@@ -785,6 +792,96 @@ class TwitchAdSkipTest {
         assertTrue(hold(p) > 0)
         assertTrue(p.segs.none { it.uri.contains("/proxyads/") })
         assertTrue(ab.proxyPausedForTest(px1))
+    }
+
+    @Test
+    fun aProxyWithAdsIsSkippedForTheNextAdFreeOneInTheSameRequest() {
+        val tw = FakeTwitch()
+        tw.proxies[px1] = "ads"
+        tw.proxies[px2] = "ok"
+        val ab = player(tw, ArrayList(), proxy = { TwitchAdBlock.Proxy("fallback", "$px1 $px2") })
+        refresh(ab)
+        tw.ads += everyone
+        tw.head++
+        val p = refresh(ab)
+        assertEquals("kein schwarzes Bild, obwohl ein Proxy selbst Werbung hat", 0, hold(p))
+        assertTrue(p.segs.last().uri.contains("/proxy/"))
+        // px1 prüft im Hintergrund noch zu Ende (px2 hat das Rennen schon gewonnen)
+        val until = System.currentTimeMillis() + 2000
+        while (!ab.proxyPausedForTest(px1) && System.currentTimeMillis() < until) Thread.sleep(10)
+        assertTrue("der Proxy mit Werbung pausiert", ab.proxyPausedForTest(px1))
+        assertEquals(px2, ab.proxyGoodForTest())
+    }
+
+    @Test
+    fun aProxyThatGetsAnAdMidBreakHandsOverRightAwayNotAfter20SecondsOfBlack() {
+        val tw = FakeTwitch()
+        tw.proxies[px1] = "fail"
+        tw.proxies[px2] = "ok"
+        val ab = player(tw, ArrayList(), proxy = { TwitchAdBlock.Proxy("fallback", "$px1 $px2") })
+        refresh(ab)
+        tw.ads += everyone
+        tw.head++
+        assertTrue(refresh(ab).segs.last().uri.contains("/proxy/"))
+        assertEquals(px2, ab.proxyGoodForTest())
+        // px2 bekommt selbst Werbung, px1 ist wieder da (eigene Sitzung)
+        tw.ads += "proxy"
+        tw.proxies[px1] = "ok:proxy1"
+        ab.unpauseProxiesForTest()
+        tw.head++
+        val p = refresh(ab)
+        assertEquals(0, hold(p))
+        assertTrue("gleich der andere Proxy: ${p.segs.last().uri}", p.segs.last().uri.contains("/proxy1/"))
+        assertTrue(ab.proxyPausedForTest(px2))
+    }
+
+    @Test
+    fun whenAllProxiesArePausedTheyAreAskedAgainOnceTheFirstMayWithoutAGrowingWait() {
+        val tw = FakeTwitch()
+        tw.proxies[px1] = "fail"
+        val ab = player(tw, ArrayList(), proxy = { TwitchAdBlock.Proxy("fallback", px1) })
+        refresh(ab)
+        tw.ads += everyone
+        repeat(4) { i ->
+            tw.head++
+            assertTrue(hold(refresh(ab)) > 0)
+            // früher: 5, 10, 20, 40 … s Wartezeit obendrauf
+            val wait = ab.retryInForTest("proxy")
+            assertTrue("Wartezeit nach ${i + 1} Fehlern: $wait ms", wait <= 20_500)
+            ab.unpauseProxiesForTest()
+            ab.retryNowForTest("proxy")
+        }
+        tw.proxies[px1] = "ok"
+        tw.head++
+        assertTrue(refresh(ab).segs.last().uri.contains("/proxy/"))
+    }
+
+    @Test
+    fun afterBlackTheProxyIsAskedAlongsideNotOnlyAfterTheSlowBridges() {
+        val tw = FakeTwitch()
+        tw.proxies[px1] = "fail"
+        val ab = player(tw, ArrayList(), proxy = { TwitchAdBlock.Proxy("fallback", px1) })
+        refresh(ab)
+        tw.ads += everyone
+        tw.head++
+        assertTrue("schwarz: Proxy kaputt", hold(refresh(ab)) > 0)
+        tw.proxies[px1] = "ok"
+        ab.unpauseProxiesForTest()
+        ab.retryNowForTest("proxy")
+        // die Ersatz-Sitzungen antworten langsam
+        val backups = everyone - "native"
+        backups.forEach { tw.slow[it] = 1500L; ab.retryNowForTest(it) }
+        tw.head++
+        val t0 = System.currentTimeMillis()
+        val p = refresh(ab)
+        assertTrue(p.segs.last().uri.contains("/proxy/"))
+        val askedAfter = synchronized(tw.proxyCalls) { tw.proxyCallTimes.last() } - t0
+        assertTrue("Proxy erst nach $askedAfter ms gefragt", askedAfter in 0..400)
+    }
+
+    @Test
+    fun defaultProxiesAreOnlyLuminousBecauseCdnPerfprodAnswersWithACloudflareWall() {
+        assertEquals(listOf("https://eu.luminous.dev", "https://eu2.luminous.dev", "https://as.luminous.dev"), TwitchAdBlock.DEFAULT_PROXIES)
     }
 
     @Test

@@ -83,8 +83,8 @@ private fun interrupted(): InterruptedIOException {
  *    [Config.rotateAfterAd] bekommt sie eine neue Geräte-ID und ein neues Token.
  *  - Ist nichts werbefrei, ersetzen schwarze, stumme 1,024-s-Stücke ("hold") die Werbung – nie echte Live-Stücke,
  *    wenn nur die Markierung der Werbung im Fenster steht.
- *  - Playlist-Proxys: https://… liefert die Master-Playlist aus einem Land ohne Werbung (luminous.dev,
- *    cdn-perfprod.com); httpproxy://[user:pass@]host:port ist ein HTTP-Proxy für Token, Master- und Media-Playlists
+ *  - Playlist-Proxys: https://… liefert die Master-Playlist aus einem Land ohne Werbung (luminous.dev);
+ *    httpproxy://[user:pass@]host:port ist ein HTTP-Proxy für Token, Master- und Media-Playlists
  *    (nie für Videostücke oder das Twitch-Konto).
  *
  * Die Playlists holt [TwitchDataSource] hierüber; die Videostücke lädt ExoPlayer selbst.
@@ -160,7 +160,7 @@ class TwitchAdBlock(
 
     /**
      * Playlist-Proxy: [mode] "off" | "fallback" (nur wenn keine eigene Sitzung werbefrei ist) | "always"; [urls] eigene
-     * Adressen (https://… oder httpproxy://[user:pass@]host:port), leer: luminous.dev und cdn-perfprod.com.
+     * Adressen (https://… oder httpproxy://[user:pass@]host:port), leer: luminous.dev.
      */
     data class Proxy(val mode: String = "off", val urls: String = "")
 
@@ -989,6 +989,18 @@ class TwitchAdBlock(
         // 2. FALLBACK: Wenn die Werbung trotz Ad-Spoofing weiter in der eigenen Playlist steckt,
         // auf eine werbefreie Ersatz-Sitzung (360p-Brücke bzw. volle Qualität) ausweichen.
         val curType = typeOf(ctx.tl.source)
+        // Der Proxy (letzte Möglichkeit vor Schwarz): Hat der Player schon das schwarze Bild – eben war nichts Eigenes
+        // werbefrei –, wird er gleich mitgefragt, neben der Suche unten; sonst erst danach, neben dem zweiten Blick auf die
+        // gehaltenen Ersatz-Sitzungen. Jede Sekunde nacheinander hier leert den Puffer des Players.
+        val wantProxy = proxyMode() != "off" && ctx.login != null
+        var pxF: Future<Backup?>? = null
+        fun askProxy(): Future<Backup?> = pxF ?: scanner.submit<Backup?> {
+            var px = backupPlaylist(ctx, "proxy", want, true)
+            // der bisherige Proxy hat jetzt selbst Werbung (pausiert): gleich der nächste
+            if (px != null && px.ads) px = backupPlaylist(ctx, "proxy", want, true)
+            px
+        }.also { pxF = it }
+        if (wantProxy && ctx.tl.source == "hold") askProxy()
         val cur = curType?.let { backupPlaylist(ctx, it, want, false) }
         val curOk = cur != null && !cur.ads
         if (!curOk && !natAds) {
@@ -1043,14 +1055,17 @@ class TwitchAdBlock(
             unmask(ctx)
             return out
         }
-        // Vor Proxy und Schwarz: die gehaltenen Ersatz-Sitzungen mit Werbung noch einmal ansehen (ohne neue Tokens) –
-        // ist die kurze Start-Werbung einer vorbei, übernimmt sie den Rest einer langen Werbepause
-        if (picks.isEmpty() && T.holdBackups) picks += recheckHeldBackups(ctx, want, curType)
-        // Letzte Möglichkeit vor Schwarz: der Playlist-Proxy (anderes Land, meist ohne Werbung) – erst jetzt, damit er
-        // nicht erfährt, was geschaut wird, solange eine eigene Sitzung werbefrei ist
-        if (picks.isEmpty() && proxyMode() != "off" && ctx.login != null) {
-            val px = within(scanner.submit<Backup?> { backupPlaylist(ctx, "proxy", want, true) }, T.proxyWait)
-            if (px != null && !px.ads) picks += px
+        // Vor Schwarz: die gehaltenen Ersatz-Sitzungen mit Werbung noch einmal ansehen (ohne neue Tokens) – ist die kurze
+        // Start-Werbung einer vorbei, übernimmt sie den Rest einer langen Werbepause – und zugleich der Playlist-Proxy
+        // (anderes Land, meist ohne Werbung). Erst jetzt, damit er nicht erfährt, was geschaut wird, solange eine eigene
+        // Sitzung werbefrei ist; eine wieder freie gehaltene Sitzung hat Vorrang.
+        if (picks.isEmpty() && (T.holdBackups || wantProxy)) {
+            val pxNow = if (wantProxy) askProxy() else null
+            if (T.holdBackups) picks += recheckHeldBackups(ctx, want, curType)
+            if (picks.isEmpty() && pxNow != null) {
+                val px = within(pxNow, T.proxyWait)
+                if (px != null && !px.ads) picks += px
+            }
         }
         for (b in picks) use(b, false)?.let { return it } // null: noch nichts Neueres als beim Player
         // Werbefrei, aber ein paar Sekunden zurück: Der Player hat noch ein paar Sekunden im Puffer, also bleibt seine
@@ -1366,7 +1381,7 @@ class TwitchAdBlock(
     }
 
     // ------------------------------------------------------------ Playlist-Proxy
-    // v1 (https://…): nur die Master-Playlist kommt vom Proxy (luminous.dev, cdn-perfprod.com).
+    // v1 (https://…): nur die Master-Playlist kommt vom Proxy (luminous.dev).
     // v2 (httpproxy://[user:pass@]host:port): ein HTTP-Proxy für das anonyme Token, die Master-Playlist und jede Media-
     // Playlist. Immer ohne Anmeldung, Cookies und die eigene Geräte-ID, nie für Videostücke, und nur, wenn jede Adresse in
     // der Master-Playlist von Twitch ist (ein Proxy kann dem Player nichts anderes unterschieben).
@@ -1466,16 +1481,21 @@ class TwitchAdBlock(
         return ProxyMaster(base, text, variants, httpProxy = base)
     }
 
+    /** Alle Proxys pausieren – frühestens ab [until] darf wieder einer. */
+    private class ProxiesPaused(val until: Long) : IOException("Proxys pausieren")
+
     /**
-     * Der zuletzt funktionierende Proxy zuerst, sonst alle anderen gleichzeitig (die erste Antwort gewinnt).
-     * [usherTemplate]: die Usher-Adresse des Players (für HTTP-Proxys).
+     * Der zuletzt funktionierende Proxy zuerst, sonst alle anderen gleichzeitig. [usherTemplate]: die Usher-Adresse des
+     * Players (für HTTP-Proxys). Mit [want] (Notlösung in der Werbepause) entscheidet auch die Media-Playlist dieser
+     * Qualität: Ein Proxy, dessen Land selbst Werbung zeigt, ist kein Ausweg – es gewinnt der erste **werbefreie**, nicht
+     * der erste, der antwortet. Jeder Proxy mit Werbung oder Fehler pausiert für sich.
      */
-    internal fun proxyMaster(login: String, usherTemplate: String? = null): ProxyMaster {
+    internal fun proxyMaster(login: String, usherTemplate: String? = null, want: Variant? = null): ProxyMaster {
         val t = now()
         val usable = parseProxyUrls(proxy().urls).filter { (proxyPaused[it] ?: 0L) <= t }
-        if (usable.isEmpty()) throw IOException("Proxys pausieren")
+        if (usable.isEmpty()) throw ProxiesPaused(proxyResumeAt())
         fun ask(base: String): ProxyMaster? = try {
-            if (isHttpProxy(base)) {
+            val m = if (isHttpProxy(base)) {
                 httpProxyMaster(base, login, usherTemplate)
             } else {
                 val url = proxyMasterUrl(base, login)
@@ -1485,9 +1505,17 @@ class TwitchAdBlock(
                 if (variants.isEmpty()) throw IOException("keine Varianten")
                 ProxyMaster(base, text, variants)
             }
+            if (want != null) {
+                val v = pickVariant(m.variants, want) ?: throw IOException("kein passender Codec (${want.family})")
+                val mt = m.httpProxy?.let { proxyFetchText(it, v.uri) } ?: fetchText(v.uri)
+                val mp = parseMedia(mt, v.uri)
+                if (mp.segs.isEmpty() || mp.ended) throw IOException("leere Playlist")
+                if ((hasAds(mt) || mp.segs.any { it.ad }) && !adOver(mp, mt, 1)) throw IOException("Werbung")
+            }
+            m
         } catch (e: Exception) {
             if (e.isInterruption()) throw interrupted()
-            Log.d(TAG, "Proxy ${proxyLabel(base)}: ${e.message}")
+            Log.i(TAG, "Proxy ${proxyLabel(base)}: ${e.message}")
             proxyPaused[base] = now() + T.proxyCooldown
             null
         }
@@ -1505,6 +1533,10 @@ class TwitchAdBlock(
     /** Nur für Tests */
     internal fun proxyGoodForTest() = proxyGood
     internal fun proxyPausedForTest(base: String) = (proxyPaused[base] ?: 0L) > now()
+    internal fun unpauseProxiesForTest() = proxyPaused.clear()
+    /** Nur für Tests: wie lange die Ersatz-Sitzung [type] noch wartet (ms) */
+    internal fun retryInForTest(type: String): Long = contexts.values.firstNotNullOfOrNull { it.sessions[type] }?.let { it.retryAt - now() } ?: 0L
+    internal fun retryNowForTest(type: String) = contexts.values.forEach { c -> c.sessions[type]?.retryAt = 0L }
 
     private fun pauseProxy(base: String?) {
         if (base == null) return
@@ -1512,9 +1544,15 @@ class TwitchAdBlock(
         if (proxyGood == base) proxyGood = null
     }
 
-    private fun openSession(ctx: Ctx, type: String, old: Session?): Session {
+    /** Ab wann der erste pausierte Proxy wieder gefragt werden darf (jetzt, wenn einer frei ist). */
+    private fun proxyResumeAt(): Long {
+        val t = now()
+        return parseProxyUrls(proxy().urls).minOfOrNull { max(t, proxyPaused[it] ?: 0L) } ?: (t + T.proxyCooldown)
+    }
+
+    private fun openSession(ctx: Ctx, type: String, old: Session?, want: Variant? = null): Session {
         if (type == "proxy") {
-            val m = proxyMaster(ctx.login ?: throw IOException("kein Kanal"), ctx.usher)
+            val m = proxyMaster(ctx.login ?: throw IOException("kein Kanal"), ctx.usher, want)
             val id = synchronized(this) { ++sessionSeq }
             return Session(id, type, m.variants, old?.errors ?: 0, old?.last).also {
                 it.base = m.base
@@ -1540,7 +1578,7 @@ class TwitchAdBlock(
 
     /** Für Logs: der Proxy ohne Anmeldedaten */
     private fun proxyLabel(base: String): String =
-        if (isHttpProxy(base)) base.replace(Regex("^httpproxy://([^@/]*@)?", RegexOption.IGNORE_CASE), "").substringBefore('/')
+        if (isHttpProxy(base)) base.replace(Regex("^httpproxy://([^/]*@)?", RegexOption.IGNORE_CASE), "").substringBefore('/')
         else base.toHttpUrlOrNull()?.host ?: base
 
     /** Der Proxy steht in einem Land ohne Werbung: Ein werbefreier Blick genügt. */
@@ -1567,7 +1605,7 @@ class TwitchAdBlock(
             val fresh = s == null || s!!.variants == null
             try {
                 if (fresh) {
-                    s = openSession(ctx, type, s).also { ctx.sessions[type] = it }
+                    s = openSession(ctx, type, s, want).also { ctx.sessions[type] = it }
                 }
                 val sess = s!!
                 val v = pickVariant(sess.variants!!, want)
@@ -1600,10 +1638,11 @@ class TwitchAdBlock(
                         val spoof = BackupSpoof(sess.ident, sess.clientId)
                         runCatching { scanner.execute { runCatching { notifyAdComplete(ctx, text, spoof) } } }
                     }
-                    sess.retryAt = lookedAt + when {
-                        type == "proxy" -> T.proxyCooldown
-                        isLq(type) -> T.lqAdCooldown
-                        else -> T.adCooldown
+                    // ein Proxy mit Werbung pausiert für sich (pauseProxy unten), die anderen dürfen sofort
+                    sess.retryAt = when {
+                        type == "proxy" -> 0L
+                        isLq(type) -> lookedAt + T.lqAdCooldown
+                        else -> lookedAt + T.adCooldown
                     }
                     sess.last = "werbung"
                     // Eine Ersatz-Sitzung mit kurzer Start-Werbung offen halten, statt sie gleich wegzuwerfen (die neue hätte
@@ -1612,6 +1651,7 @@ class TwitchAdBlock(
                     val holdSession = type != "proxy" && T.holdBackups && T.rotateAfterAd > 0 && !(isLq(type) && T.lqAdCooldown == 0L)
                     if (type == "proxy") {
                         pauseProxy(sess.base)
+                        Log.i(TAG, "Proxy ${sess.base?.let { proxyLabel(it) }}: Werbung")
                         sess.variants = null
                         sess.httpProxy = null
                         sess.adSince = 0
@@ -1639,7 +1679,14 @@ class TwitchAdBlock(
                     return@repeat
                 }
                 val msg = e.message ?: e.toString()
-                fail(ctx, type, s, msg, if (msg.contains("forbidden", true)) T.forbidden else 0)
+                // Proxys: jeder fehlerhafte pausiert für sich (proxyMaster) – wieder fragen, sobald einer darf, nicht nach
+                // einer von Fehler zu Fehler wachsenden Wartezeit (bis 60 s schwarz in einer langen Werbepause)
+                val cooldown = when {
+                    type == "proxy" -> max(500L, ((e as? ProxiesPaused)?.until ?: proxyResumeAt()) - now())
+                    msg.contains("forbidden", true) -> T.forbidden
+                    else -> 0L
+                }
+                fail(ctx, type, s, msg, cooldown)
                 return null
             }
         }
@@ -1930,7 +1977,8 @@ class TwitchAdBlock(
         const val PAT_HASH = "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9"
 
         /** Playlist-Proxys (wie streamlink-ttvlol / Xtra): holen den Stream aus einem Land, in dem Twitch keine Werbung zeigt */
-        val DEFAULT_PROXIES = listOf("https://eu.luminous.dev", "https://eu2.luminous.dev", "https://as.luminous.dev", "https://lb-as.cdn-perfprod.com")
+        // lb-as.cdn-perfprod.com antwortet seit 12/2026 nur noch mit einer Cloudflare-Sperre (HTTP 403 „Just a moment“)
+        val DEFAULT_PROXIES = listOf("https://eu.luminous.dev", "https://eu2.luminous.dev", "https://as.luminous.dev")
 
         private val PROXY_URL = Regex("^(https|httpproxy)://[^/\\s]+", RegexOption.IGNORE_CASE)
 

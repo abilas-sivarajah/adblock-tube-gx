@@ -190,7 +190,7 @@ fun SettingsScreen() {
             }
             item { ChoiceRow("Werbefreier Proxy", proxyModes[s.twitchProxyMode] ?: s.twitchProxyMode) { dialog = "twitch-proxy" } }
             if (s.twitchProxyMode != "off") {
-                item { ChoiceRow("Proxy-Adressen", s.twitchProxyUrl.ifBlank { "luminous.dev & cdn-perfprod" }) { dialog = "twitch-proxy-url" } }
+                item { ChoiceRow("Proxy-Adressen", s.twitchProxyUrl.ifBlank { "luminous.dev" }) { dialog = "twitch-proxy-url" } }
             }
             item {
                 Text(
@@ -329,7 +329,7 @@ fun SettingsScreen() {
                 text = {
                     Column {
                         Text(
-                            "Leer: luminous.dev & cdn-perfprod. Mehrere mit Leerzeichen trennen. https://… ist ein Playlist-Proxy („{channel}“ steht für den Kanal, sonst …/live/<kanal>); httpproxy://[user:pass@]host:port ist ein HTTP-Proxy für alle Playlists (z. B. TTV LOL PRO v2 oder ein eigener) – das Video kommt immer direkt.",
+                            "Leer: luminous.dev. Mehrere mit Leerzeichen trennen. https://… ist ein Playlist-Proxy („{channel}“ steht für den Kanal, sonst …/live/<kanal>); httpproxy://[user:pass@]host:port ist ein HTTP-Proxy für alle Playlists (z. B. TTV LOL PRO v2 oder ein eigener) – das Video kommt immer direkt.",
                             fontSize = 13.sp,
                             color = Yt.colors.textSecondary,
                         )
