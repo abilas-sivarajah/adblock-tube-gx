@@ -200,6 +200,16 @@ private fun MoreVods(login: String, current: String, modifier: Modifier) {
 fun TwitchAdOverlay(compact: Boolean, modifier: Modifier = Modifier) {
     val ads by TwitchPlayer.ads.collectAsStateWithLifecycle()
     if (compact || (!ads.masked && !ads.bridge)) return
+    // Countdown bis zum Ende der Werbepause laut Twitchs Markierung (jede Sekunde neu)
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(ads.masked, ads.endsAt) {
+        nowMs = System.currentTimeMillis()
+        while (ads.masked && ads.endsAt > nowMs) {
+            delay(1000)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    val left = if (ads.endsAt > 0) ((ads.endsAt - nowMs + 999) / 1000).toInt() else 0
     val pulse by rememberInfiniteTransition(label = "werbung").animateFloat(1f, 0.3f, infiniteRepeatable(tween(600), RepeatMode.Reverse), label = "punkt")
     Box(
         modifier
@@ -225,6 +235,8 @@ fun TwitchAdOverlay(compact: Boolean, modifier: Modifier = Modifier) {
             )
             Text(
                 when {
+                    ads.masked && left in 1..600 ->
+                        (if (ads.hold) "Twitch zeigt gerade überall Werbung" else "Werbung läuft stumm im Hintergrund") + " – noch ca. $left s"
                     ads.masked && ads.hold -> "Twitch zeigt gerade überall Werbung – gleich geht's live weiter"
                     ads.masked -> "Werbung läuft stumm im Hintergrund"
                     else -> "Werbung übersprungen – kurz in 360p"

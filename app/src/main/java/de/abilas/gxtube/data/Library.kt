@@ -86,7 +86,7 @@ data class Settings(
     val twitchAdSpoofing: Boolean = true,
     /** Playlist-Proxy gegen Werbung: "off", "fallback" (nur wenn keine eigene Sitzung werbefrei ist) oder "always" */
     val twitchProxyMode: String = "fallback",
-    /** Eigene Proxy-Adressen (mehrere mit Leerzeichen); leer = luminous.dev */
+    /** Eigene Proxy-Adressen (mehrere mit Leerzeichen): https://… oder httpproxy://[user:pass@]host:port; leer = luminous.dev und cdn-perfprod.com */
     val twitchProxyUrl: String = "",
     /** Twitch in 1440p / HEVC / AV1 anfragen (Enhanced Broadcasting), sonst nur H.264 */
     val twitchEnhanced: Boolean = false,

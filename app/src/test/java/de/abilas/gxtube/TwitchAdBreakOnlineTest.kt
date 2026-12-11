@@ -240,7 +240,7 @@ class TwitchAdBreakOnlineTest {
                 assertEquals("ts: keine Werbung beim Player", 0, o.adsDelivered)
             } else {
                 // fMP4: Die MPEG-TS-Ersatzstücke passen nicht – die Werbung läuft abgedeckt und stumm
-                assertTrue("mp4: abgedeckt: ${o.events}", o.events.any { it.contains("Masked(hold=false)") })
+                assertTrue("mp4: abgedeckt: ${o.events}", o.events.any { it.contains("Masked(hold=false,") })
                 assertEquals("mp4: keine Ersatzbild-Stücke", 0, o.holds)
             }
             assertNotNull("$format: zurück zur eigenen Sitzung", o.backSec)

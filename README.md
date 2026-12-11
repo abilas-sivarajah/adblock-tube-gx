@@ -96,13 +96,21 @@ Protokoll: [PROTOCOL.md](https://github.com/abilas-sivarajah/adblock-tube-gx-des
   sofort in 360p (zwei getrennte Sitzungen als Android- und iOS-App), dann wieder in voller Qualität – und kehrt
   danach zum eigenen Stream zurück: sobald dort wieder Live-Stücke kommen, auch wenn Twitch die Werbung noch
   minutenlang in der Playlist stehen lässt (nach einer Start-Werbung). Nur wenn Twitch in allen Sitzungen
-  Werbung zeigt, läuft für die Dauer der Werbung ein schwarzes Bild („Twitch zeigt gerade überall Werbung“).
+  Werbung zeigt, läuft für die Dauer der Werbung ein schwarzes Bild („Twitch zeigt gerade überall Werbung – noch ca.
+  N s“) – nie über echten Live-Stücken, wenn nur die Markierung der Werbung in der Playlist steht.
   Zuerst wird die Werbung per Ad-Spoofing als „gesehen“ gemeldet – oft endet die Pause dann sofort ohne Wechsel.
   Abschaltbar unter Einstellungen → Twitch („Werbung als gesehen melden“).
+- **Ersatz-Sitzungen vorgewärmt und gehalten:** Kurz nach dem Start öffnet GX Tube die ersten Ersatz-Sitzungen und hält
+  sie außerhalb der Werbepausen sanft wach – ihre eigene Start-Werbung ist dann vor der ersten Werbepause vorbei. Eine
+  Ersatz-Sitzung mit kurzer eigener Werbung bleibt offen und wird alle 2,5 s erneut geprüft; erst nach 35 s Werbung
+  bekommt sie eine neue Geräte-ID. Player-Typen (Stand 12/2026): `channel_home_live`, `dashboard`, `mobile_feed`
+  (Android), `popout`, `site` (Android-App, iOS), `mobile_web`, TV-App, `frontpage`, `embed` und die 360p-Brücken.
 - **Werbefreier Proxy (Notlösung):** Zeigt Twitch in *allen* eigenen Sitzungen Werbung, fragt GX Tube als letzte
-  Möglichkeit einen Playlist-Proxy in einem Land ohne Twitch-Werbung (Standard: luminous.dev, eigene Adressen
-  möglich). Über ihn laufen **nur die Playlists** – das Video, dein Konto, Cookies und Geräte-IDs nie; er sieht aber,
-  welchen Kanal du schaust. Einstellbar unter Einstellungen → Twitch: **Als Notlösung** (Standard), **Immer** oder **Aus**.
+  Möglichkeit einen Playlist-Proxy in einem Land ohne Twitch-Werbung (Standard: luminous.dev und cdn-perfprod.com,
+  eigene Adressen möglich). Auch ein **HTTP-Proxy** geht: `httpproxy://[user:pass@]host:port` (z. B. TTV LOL PRO v2
+  oder ein eigener) – über ihn laufen das anonyme Token, die Master- und jede Media-Playlist. Über einen Proxy laufen
+  **nur die Playlists** – das Video, dein Konto, Cookies und Geräte-IDs nie; er sieht aber, welchen Kanal du schaust.
+  Einstellbar unter Einstellungen → Twitch: **Als Notlösung** (Standard), **Immer** oder **Aus**.
 - **Höhere Qualität (bis 1440p, HEVC/AV1):** Schalter unter Einstellungen → Twitch (standardmäßig aus) für Streams mit
   Enhanced Broadcasting – wenn das Handy HEVC oder AV1 kann. Live läuft etwa 4 s hinter der Live-Kante.
 - **Chat:** Mitlesen geht ohne Konto. Zum **Schreiben** unter Einstellungen → Twitch (oder direkt im Chat)

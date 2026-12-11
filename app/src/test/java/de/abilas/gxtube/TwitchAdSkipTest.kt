@@ -1,6 +1,8 @@
 package de.abilas.gxtube
 
 import de.abilas.gxtube.twitch.TwitchAdBlock
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -59,8 +61,13 @@ class TwitchAdSkipTest {
         /** Token-Anfragen: Sitzung, Abfrage (operationName) und Kopfzeilen */
         val tokenCalls = ArrayList<Triple<String, String, Map<String, String>>>()
         val adEvents = ArrayList<String>()
-        /** Kopfzeilen der RecordAdEvent-Anfragen */
+        /** Kopfzeilen und Inhalt der RecordAdEvent-Anfragen */
         val spoofHeaders = ArrayList<Map<String, String>>()
+        val spoofBodies = ArrayList<String>()
+        /** HTTP-Proxy (httpproxy://): beantwortet die Anfragen, die über ihn laufen – Adresse, Kopfzeilen -> Status, Antwort */
+        var viaProxy: ((String, Map<String, String>) -> Pair<Int, String>)? = null
+        /** Anfragen über den HTTP-Proxy: Proxy, Adresse, Kopfzeilen */
+        val viaProxyCalls = ArrayList<Triple<String, String, Map<String, String>>>()
         /** Twitch nimmt nur die gespeicherte Abfrage (persistedQuery), nicht den Abfragetext */
         var rejectTemplate = false
         /** Ad-Spoofing beendet die Werbung erst nach so vielen Millisekunden */
@@ -111,6 +118,11 @@ class TwitchAdSkipTest {
             val headers = req.headers.toMap()
             fun answer(code: Int, text: String) = Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(code).message("OK")
                 .body(text.toResponseBody("application/vnd.apple.mpegurl".toMediaType())).build()
+            req.tag(TwitchAdBlock.ViaProxy::class.java)?.let { via ->
+                synchronized(viaProxyCalls) { viaProxyCalls += Triple(via.proxy, url, headers) }
+                val (code, text) = viaProxy?.invoke(url, headers) ?: (502 to "")
+                return@Interceptor answer(code, text)
+            }
             proxies.keys.firstOrNull { url.startsWith(it) }?.let { base ->
                 synchronized(proxyCalls) { proxyCalls += url to headers }
                 return@Interceptor when (proxies[base]) {
@@ -127,6 +139,7 @@ class TwitchAdSkipTest {
                         synchronized(adEvents) {
                             spoofCalls++
                             spoofHeaders += headers
+                            spoofBodies += sent
                         }
                         if (slowSpoofMs > 0) Thread.sleep(slowSpoofMs)
                         if (spoofFails) return@Interceptor Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
@@ -177,10 +190,11 @@ class TwitchAdSkipTest {
 
     /**
      * Die Techniken einzeln (wie die Desktop-Tests ohne die Einstellungen der App): die bisherigen Player-Typen, ohne
-     * Vorwärmen, eigene Geräte-IDs, frühes Melden und Warten auf eine Quelle, die zurückliegt.
+     * Vorwärmen, Wachhalten, gehaltene Ersatz-Sitzungen, eigene Geräte-IDs, frühes Melden und Warten auf eine Quelle, die
+     * zurückliegt.
      */
     private val classic = TwitchAdBlock.Config(
-        hqDwell = 8000, spoofSettle = 0, lagWait = 0, prewarm = false, earlySpoof = false, freshIdentity = false,
+        hqDwell = 8000, spoofSettle = 0, lagWait = 0, prewarm = false, earlySpoof = false, freshIdentity = false, keepalive = false, holdBackups = false,
         backupTypes = listOf("popout", "frontpage", "mobile_web", "site", "autoplay", "picture-by-picture"),
     )
 
@@ -454,7 +468,7 @@ class TwitchAdSkipTest {
         tw.head++
         val p = refresh(ab)
         assertEquals("keine MPEG-TS-Ersatzstücke im fMP4-Stream", 0, hold(p))
-        assertTrue(events.toString(), events.any { it.contains("Masked(hold=false)") })
+        assertTrue(events.toString(), events.any { it.contains("Masked(hold=false,") })
     }
 
     // ---- Der Player darf nicht auf langsame Anfragen warten (sonst läuft sein Puffer leer und das Bild steht)
@@ -519,7 +533,7 @@ class TwitchAdSkipTest {
         val ab = player(tw, events)
         val p = refresh(ab)
         assertEquals("kein MPEG-TS-Stück im fMP4-Stream", 0, hold(p))
-        assertTrue(events.toString(), events.any { it.contains("Masked(hold=false)") })
+        assertTrue(events.toString(), events.any { it.contains("Masked(hold=false,") })
         tw.head++
         assertEquals(0, hold(refresh(ab)))
     }
@@ -827,10 +841,11 @@ class TwitchAdSkipTest {
         val tw = FakeTwitch()
         val ab = player(tw, ArrayList(), config = TwitchAdBlock.Config(prewarmDelay = 60_000))
         refresh(ab)
-        tw.ads += listOf("native", "embed", "popout", "frontpage", "thunderdome", "mobile_web", "autoplay", "picture-by-picture")
+        // alle mit Werbung außer der TV-Sitzung
+        tw.ads += prodAll.filter { it != "tv" }
         tw.head++
         refresh(ab)
-        repeat(3) {
+        repeat(4) {
             Thread.sleep(20)
             tw.head++
             refresh(ab)
@@ -861,19 +876,19 @@ class TwitchAdSkipTest {
     @Test
     fun prewarmOpensTheBridgesBeforeTheFirstAd() {
         val tw = FakeTwitch()
-        val ab = player(tw, ArrayList(), config = TwitchAdBlock.Config(prewarmDelay = 5))
+        val ab = player(tw, ArrayList(), config = TwitchAdBlock.Config(prewarmDelay = 5, keepaliveInterval = 60_000))
         refresh(ab)
         val deadline = System.currentTimeMillis() + 3000
-        val want = listOf("autoplay/android", "picture-by-picture/ios", "embed/web")
+        val want = listOf("autoplay/android", "autoplay/ios", "channel_home_live/web", "dashboard/web")
         while (System.currentTimeMillis() < deadline && !synchronized(tw.tokenRequests) { tw.tokenRequests.containsAll(want) }) Thread.sleep(10)
         assertTrue(tw.tokenRequests.toString(), tw.tokenRequests.containsAll(want))
         Thread.sleep(50)
         val before = tw.tokenRequests.size
-        tw.ads += "native"
+        tw.ads += listOf("native", "channel_home_live", "dashboard", "mobile_feed", "popout", "site", "mobile_web", "tv", "frontpage", "embed")
         tw.head++
         val p = refresh(ab)
-        assertTrue(isBridge(p))
-        assertTrue("kein neues Token für die Brücken", tw.tokenRequests.drop(before).none { it.startsWith("autoplay") || it.startsWith("picture-by-picture") })
+        assertTrue(p.segs.last().uri, p.segs.last().uri.contains("/autoplay/"))
+        assertTrue("kein neues Token für die vorgewärmten Brücken", synchronized(tw.tokenRequests) { tw.tokenRequests.drop(before) }.none { it.startsWith("autoplay/") })
     }
 
     // ---- Ad-Spoofing: noch einmal schauen, angekündigte Werbung, Reihenfolge, Zusammenfassung
@@ -945,7 +960,10 @@ class TwitchAdSkipTest {
 
     // ---- dieselben Fälle mit den Einstellungen der App (Config())
 
-    private val prodAll = listOf("native", "embed", "popout", "tv", "frontpage", "thunderdome", "mobile_web", "site", "autoplay", "picture-by-picture")
+    private val prodAll = listOf(
+        "native", "channel_home_live", "dashboard", "mobile_feed", "popout", "site", "mobile_web", "tv", "frontpage", "embed", "thunderdome",
+        "autoplay", "picture-by-picture",
+    )
 
     @Test
     fun appConfigEverythingWithAdsIsHeldBlack() {
@@ -988,6 +1006,261 @@ class TwitchAdSkipTest {
         }
         assertTrue("dann volle Qualität: ${p.segs.last().uri}", p.segs.last().uri.contains("/popout/"))
         assertEquals(2000L, TwitchAdBlock.Config().hqDwell)
+    }
+
+    // ---- Phase 2 (12/2026): gehaltene Ersatz-Sitzungen, Wachhalten, Rückkehr-Markierung, Ad-Spoofing, httpproxy://
+
+    private fun waitFor(ms: Long = 3000, ok: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < deadline && !ok()) Thread.sleep(5)
+    }
+
+    @Test
+    fun heldBackupTakesOverWithoutANewTokenOnceItsPreRollEnds() {
+        val tw = FakeTwitch()
+        val config = classic.copy(
+            holdBackups = true, freshIdentity = true, backupTypes = listOf("popout", "autoplay"),
+            heldRecheck = 10, rotateAfterAd = 60_000, adCooldown = 60_000, lqAdCooldown = 60_000,
+        )
+        val ab = player(tw, ArrayList(), config = config)
+        refresh(ab)
+        tw.ads += listOf("native", "popout", "autoplay")
+        tw.head++
+        assertTrue("zuerst schwarz, überall Werbung", hold(refresh(ab)) > 0)
+        val tokens = tw.tokenCalls.size
+        // Start-Werbung auf popout vorbei (Reste stehen noch oben im Fenster), die eigene Sitzung hat weiter Werbung
+        tw.ads -= "popout"
+        tw.tailLive += "popout"
+        Thread.sleep(20)
+        tw.head++
+        val p = refresh(ab)
+        assertEquals("gleich kein schwarzes Bild mehr", 0, hold(p))
+        assertTrue("die gehaltene popout-Sitzung übernimmt: ${p.segs.map { it.uri }}", p.segs.last().uri.contains("/popout/"))
+        assertFalse("ohne ihre alten Werbestücke", p.segs.any { it.ad })
+        assertEquals("kein neues Token (Sitzung gehalten)", tokens, tw.tokenCalls.size)
+    }
+
+    @Test
+    fun heldBackupGetsANewDeviceIdOnlyAfterRotateAfterAd() {
+        val tw = FakeTwitch()
+        val config = classic.copy(holdBackups = true, freshIdentity = true, backupTypes = listOf("autoplay"), heldRecheck = 5, rotateAfterAd = 30, lqAdCooldown = 5)
+        val ab = player(tw, ArrayList(), config = config)
+        refresh(ab)
+        tw.ads += listOf("native", "autoplay")
+        tw.head++
+        refresh(ab)
+        fun auto() = synchronized(tw.tokenRequests) { tw.tokenCalls.filter { it.first == "autoplay" }.map { it.third["X-Device-Id"] } }
+        val first = auto().single()
+        Thread.sleep(10)
+        tw.head++
+        refresh(ab)
+        assertEquals("vor rotateAfterAd kein neues Token", 1, auto().size)
+        Thread.sleep(35)
+        tw.head++
+        refresh(ab)
+        Thread.sleep(10)
+        tw.head++
+        refresh(ab)
+        val devices = auto()
+        assertTrue("danach ein neues Token: $devices", devices.size >= 2)
+        assertTrue("mit neuer Geräte-ID", devices.last() != first)
+    }
+
+    @Test
+    fun liveSegmentsWithOnlyAnAdMarkerAreNeverReplacedByBlack() {
+        val tw = FakeTwitch()
+        tw.adSeconds = 100_000.0 // die Markierung sagt "läuft noch", alle Stücke sind live
+        val ab = player(tw, ArrayList(), config = classic.copy(backupTypes = listOf("popout", "autoplay")))
+        refresh(ab)
+        tw.tagsOnly += "native"
+        tw.ads += listOf("popout", "autoplay")
+        tw.head++
+        val p = refresh(ab)
+        assertEquals("kein schwarzes Bild über echten Live-Stücken", 0, hold(p))
+        assertTrue(p.segs.last().uri.contains("/native/"))
+        assertFalse("Markierung entfernt", p.text.contains("stitched-ad"))
+    }
+
+    @Test
+    fun liveReturnMarkerEndsTheBreak() {
+        val raw = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n" +
+            "#EXT-X-DATERANGE:ID=\"stitched-ad-1\",CLASS=\"twitch-stitched-ad\",START-DATE=\"2026-12-11T00:10:00.000Z\",DURATION=90.0\n" +
+            "#EXT-X-DATERANGE:ID=\"source-1\",CLASS=\"twitch-stream-source\",START-DATE=\"2026-12-11T00:10:15.000Z\",X-TV-TWITCH-STREAM-SOURCE=\"live\"\n" +
+            "#EXTINF:2.000,live\nhttps://video-edge.example/native/10.ts\n"
+        assertTrue(TwitchAdBlock.liveSourceAfterAd(raw))
+        assertFalse("Rückkehr vor der Werbung zählt nicht", TwitchAdBlock.liveSourceAfterAd(raw.replace("00:10:15", "00:09:15")))
+    }
+
+    private fun jwt(payload: String) =
+        "eyJhbGciOiJIUzUxMiJ9." + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(payload.toByteArray()) + ".sig"
+
+    private fun eventNames(body: String) = Regex("\"eventName\":\"([^\"]+)\"").findAll(body).map { it.groupValues[1] }.toList()
+
+    private fun adSessionIds(body: String) = kotlinx.serialization.json.Json.parseToJsonElement(body).let { it as kotlinx.serialization.json.JsonArray }.map {
+        val input = it.jsonObject["variables"]!!.jsonObject["input"]!!.jsonObject
+        kotlinx.serialization.json.Json.parseToJsonElement(input["eventPayload"]!!.jsonPrimitive.content).jsonObject["ad_session_id"]!!.jsonPrimitive.content
+    }.toSet()
+
+    @Test
+    fun adSpoofingReadsTheAdSessionIdReportsBothWaysWithTvLoginAndJwtViewerAndEndsThePodLast() = withLogin(TwitchAdBlock.TV_CLIENT) {
+        val tw = FakeTwitch()
+        val ab = TwitchAdBlock(tw.client, { ByteArray(188) }, { true }, { TwitchAdBlock.Proxy() }, classic)
+        val rads = jwt("{\"viewer\":\"123456\",\"session\":\"sess-jwt\",\"duration\":15}")
+        fun pl(n: Int) = "#EXTM3U\n#EXT-X-DATERANGE:ID=\"stitched-ad-a$n\",CLASS=\"twitch-stitched-ad\",DURATION=15.0," +
+            "X-TV-TWITCH-AD-AD-SESSION-ID=\"ad-sess-42\",X-TV-TWITCH-AD-RADS-TOKEN=\"$rads\",X-TV-TWITCH-AD-ROLL-TYPE=\"MIDROLL\"," +
+            "X-TV-TWITCH-AD-POD-POSITION=\"${n - 1}\",X-TV-TWITCH-AD-POD-LENGTH=\"2\"\n"
+        assertTrue(ab.notifyAdCompleteForTest(pl(1)))
+        assertEquals("TV-Anmeldung + JWT-Zuschauer: angemeldet und anonym gleichzeitig", 2, tw.spoofCalls)
+        assertEquals(setOf(true, false), tw.spoofHeaders.map { it.containsKey("Authorization") }.toSet())
+        for (body in tw.spoofBodies) {
+            assertFalse("bei Spot 1 von 2 noch kein Ende des Blocks", "video_ad_pod_complete" in eventNames(body))
+            assertEquals(setOf("ad-sess-42"), adSessionIds(body))
+        }
+        assertTrue(ab.notifyAdCompleteForTest(pl(2)))
+        assertEquals(4, tw.spoofCalls)
+        for (body in tw.spoofBodies.drop(2)) assertTrue("bei Spot 2 von 2 das Ende des Blocks", "video_ad_pod_complete" in eventNames(body))
+    }
+
+    @Test
+    fun adSpoofingWithWebLoginAndJwtViewerStaysSequentialLoggedInFirst() = withLogin(TwitchAdBlock.WEB_CLIENT) {
+        val tw = FakeTwitch()
+        val ab = TwitchAdBlock(tw.client, { ByteArray(188) }, { true }, { TwitchAdBlock.Proxy() }, classic)
+        val pl = "#EXTM3U\n#EXT-X-DATERANGE:ID=\"stitched-ad-w1\",CLASS=\"twitch-stitched-ad\",DURATION=15.0," +
+            "X-TV-TWITCH-AD-RADS-TOKEN=\"${jwt("{\"viewer\":\"123456\"}")}\",X-TV-TWITCH-AD-POD-POSITION=\"0\",X-TV-TWITCH-AD-POD-LENGTH=\"1\"\n"
+        assertTrue(ab.notifyAdCompleteForTest(pl))
+        assertEquals("der erste Weg klappt: kein zweiter", 1, tw.spoofCalls)
+        assertEquals("OAuth geheim", tw.spoofHeaders[0]["Authorization"])
+        assertEquals(setOf("123456"), setOf(TwitchAdBlock.decodeJwtPayload(jwt("{\"viewer\":\"123456\"}"))!!["viewer"]!!.jsonPrimitive.content))
+    }
+
+    @Test
+    fun aBackupWithOnlyTheMarkerOfARunningAdIsNotAdFree() {
+        val tw = FakeTwitch()
+        tw.adSeconds = 100_000.0 // angekündigte bzw. laufende Werbung: Markierung im Fenster, alle Stücke live
+        val ab = player(tw, ArrayList(), config = classic.copy(backupTypes = listOf("popout", "autoplay")))
+        refresh(ab)
+        tw.tagsOnly += listOf("native", "popout", "autoplay")
+        tw.head++
+        val p = refresh(ab)
+        assertEquals("kein schwarzes Bild", 0, hold(p))
+        assertTrue("keine 360p-Brücke mit derselben Markierung: ${p.segs.last().uri}", p.segs.last().uri.contains("/native/"))
+    }
+
+    @Test
+    fun aBackupWithTheMarkerOfAFinishedAdIsUsableRightAway() {
+        val tw = FakeTwitch()
+        val ab = player(tw, ArrayList(), config = classic.copy(backupTypes = listOf("popout"), proof = 0))
+        refresh(ab)
+        tw.adStart = T0 - 600_000 // die Werbung ist lange vorbei, ihre Markierung steht noch im Fenster
+        tw.tagsOnly += "popout"
+        tw.ads += "native"
+        tw.head++
+        val p = refresh(ab)
+        assertEquals(0, hold(p))
+        assertTrue("popout übernimmt: ${p.segs.last().uri}", p.segs.last().uri.contains("/popout/"))
+        assertFalse("ohne die Markierung", p.text.contains("stitched-ad"))
+    }
+
+    @Test
+    fun keepaliveReopensARenewedSessionAndStopsForAnotherChannel() {
+        val tw = FakeTwitch()
+        val config = classic.copy(
+            prewarm = true, keepalive = true, holdBackups = true, freshIdentity = true, backupTypes = listOf("autoplay", "popout"),
+            prewarmDelay = 5, keepaliveInterval = 20, rotateAfterAd = 1, lqAdCooldown = 1, adCooldown = 1,
+        )
+        val ab = player(tw, ArrayList(), config = config)
+        refresh(ab)
+        tw.ads += "autoplay"
+        fun auto() = synchronized(tw.tokenRequests) { tw.tokenCalls.filter { it.first == "autoplay" }.map { it.third["X-Device-Id"] } }
+        var i = 0
+        while (i++ < 40 && auto().size < 2) {
+            Thread.sleep(15)
+            tw.head++
+            refresh(ab) // der Player fragt weiter (der Stream läuft)
+        }
+        val devices = auto()
+        assertTrue("nach dem Erneuern wieder geöffnet: $devices", devices.size >= 2)
+        assertTrue("mit neuer Geräte-ID", devices[0] != devices[1])
+        assertTrue("läuft", ab.keepaliveForTest("live:streamer"))
+        ab.handle("https://usher.ttvnw.net/api/channel/hls/other.m3u8?token=other&sig=x&supported_codecs=avc1")
+        assertFalse("anderer Kanal: kein Wachhalten mehr für den alten", ab.keepaliveForTest("live:streamer"))
+        tw.head++
+        refresh(ab)
+        assertTrue("zurück auf dem Kanal: läuft wieder", ab.keepaliveForTest("live:streamer"))
+    }
+
+    private val tokenJson = "{\"data\":{\"streamPlaybackAccessToken\":{\"value\":\"proxy\",\"signature\":\"sig\",\"authorization\":{\"isForbidden\":false}}}}"
+
+    @Test
+    fun alwaysWithAFailingHttpProxyPausesItAndLoadsDirectly() {
+        val tw = FakeTwitch()
+        val proxyMedia = ArrayList<String>()
+        tw.viaProxy = { url, _ ->
+            when {
+                url.startsWith("https://gql.twitch.tv/") -> 200 to tokenJson
+                url.contains("usher.ttvnw.net/") -> 200 to tw.master("proxy")
+                else -> {
+                    synchronized(proxyMedia) { proxyMedia += url }
+                    502 to "" // hängt bzw. versagt
+                }
+            }
+        }
+        val ab = TwitchAdBlock(tw.client, { ByteArray(188) }, { true }, { TwitchAdBlock.Proxy("always", "httpproxy://px.example:2023") }, classic)
+        val m = String(ab.handle(usher)!!)
+        assertTrue(m, m.contains("/v1/playlist/proxy-720.m3u8"))
+        assertEquals("Twitch selbst nicht gefragt", 0, tw.usherCalls)
+        val url = "https://video-weaver.example.hls.ttvnw.net/v1/playlist/proxy-720.m3u8"
+        assertTrue("direkt geladen", TwitchAdBlock.parseMedia(String(ab.handle(url)!!), url).segs.isNotEmpty())
+        tw.head++
+        assertTrue(TwitchAdBlock.parseMedia(String(ab.handle(url)!!), url).segs.isNotEmpty())
+        assertEquals("ein pausierter Proxy wird nicht bei jeder Aktualisierung gefragt", 1, proxyMedia.size)
+    }
+
+    @Test
+    fun httpProxyTunnelsTokenUsherAndEveryMediaPlaylistWithoutTheAccount() = withLogin(TwitchAdBlock.WEB_CLIENT) {
+        val tw = FakeTwitch()
+        tw.viaProxy = { url, headers ->
+            assertTrue("kein Konto über den Proxy: $headers", headers.keys.none { it.equals("Authorization", true) || it.equals("Cookie", true) })
+            when {
+                url.startsWith("https://gql.twitch.tv/") -> 200 to tokenJson
+                url.contains("usher.ttvnw.net/") -> 200 to "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3422999,RESOLUTION=1280x720,CODECS=\"avc1.4D401F,mp4a.40.2\",FRAME-RATE=60.000\n" +
+                    "https://eun11.playlist.ttvnw.net/v1/playlist/proxy-720.m3u8\n"
+                url.contains("playlist.ttvnw.net/") -> 200 to tw.playlist("proxy")
+                else -> 404 to ""
+            }
+        }
+        val ab = player(tw, ArrayList(), config = classic.copy(backupTypes = listOf("autoplay")), proxy = { TwitchAdBlock.Proxy("fallback", "httpproxy://px.example:2023") })
+        refresh(ab)
+        tw.ads += listOf("native", "autoplay")
+        tw.head++
+        val p = refresh(ab)
+        assertEquals("kein schwarzes Bild", 0, hold(p))
+        assertTrue("werbefreie Playlist über den HTTP-Proxy: ${p.segs.last().uri}", p.segs.last().uri.contains("/proxy/"))
+        val calls = synchronized(tw.viaProxyCalls) { tw.viaProxyCalls.toList() }
+        assertTrue(calls.all { it.first == "httpproxy://px.example:2023" })
+        assertTrue("Token über den Proxy", calls.any { it.second.startsWith("https://gql.twitch.tv/") })
+        assertTrue("Usher über den Proxy", calls.any { it.second.contains("usher.ttvnw.net/") })
+        assertTrue("Media-Playlist über den Proxy", calls.any { it.second.contains("playlist.ttvnw.net/") })
+        assertTrue("Videostücke nie über den Proxy", calls.none { it.second.endsWith(".ts") })
+    }
+
+    @Test
+    fun httpProxyAddressesAndTargets() {
+        assertEquals(TwitchAdBlock.Companion.HttpProxy("px.example", 80, null, null), TwitchAdBlock.parseHttpProxy("httpproxy://px.example:80"))
+        assertEquals(TwitchAdBlock.Companion.HttpProxy("px.example", 8080, null, null), TwitchAdBlock.parseHttpProxy("httpproxy://px.example"))
+        assertEquals(TwitchAdBlock.Companion.HttpProxy("::1", 3128, "u ser", "p@ss"), TwitchAdBlock.parseHttpProxy("httpproxy://u%20ser:p%40ss@[::1]:3128"))
+        assertEquals("kaputte Prozent-Kodierung bleibt", "a%zz", TwitchAdBlock.parseHttpProxy("httpproxy://a%zz:b@h:1")!!.user)
+        assertEquals(null, TwitchAdBlock.parseHttpProxy("https://px.example"))
+        assertEquals(null, TwitchAdBlock.parseHttpProxy("httpproxy://px.example:70000"))
+        assertEquals(listOf("httpproxy://px.example:2023", "https://eu.luminous.dev"), TwitchAdBlock.parseProxyUrls("httpproxy://px.example:2023, http://offen.example https://eu.luminous.dev"))
+        assertTrue(TwitchAdBlock.isProxyTarget("https://gql.twitch.tv/gql"))
+        assertTrue(TwitchAdBlock.isProxyTarget("https://usher.ttvnw.net/api/channel/hls/x.m3u8"))
+        assertTrue(TwitchAdBlock.isProxyTarget("https://eun11.playlist.live-video.net/v1/playlist/a.m3u8"))
+        assertTrue(TwitchAdBlock.isProxyTarget("https://video-weaver.fra05.hls.ttvnw.net/v1/playlist/a.m3u8"))
+        assertFalse("nur /gql", TwitchAdBlock.isProxyTarget("https://gql.twitch.tv/other"))
+        assertFalse("keine Videostücke", TwitchAdBlock.isProxyTarget("https://video-edge-abc.fra05.abs.hls.ttvnw.net/v1/segment/x.ts"))
+        assertFalse(TwitchAdBlock.isProxyTarget("http://usher.ttvnw.net/api/channel/hls/x.m3u8"))
+        assertTrue("live-video.net gehört Twitch", TwitchAdBlock.isTwitchUrl("https://x.playlist.live-video.net/v1/playlist/a.m3u8"))
     }
 
     private companion object {

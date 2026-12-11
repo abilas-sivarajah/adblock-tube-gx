@@ -24,6 +24,10 @@ data class TwitchAdState(
     val bridge: Boolean = false,
     /** Werbepausen, die seit dem Start des Streams ausgeblendet wurden */
     val blocked: Int = 0,
+    /** Ende der Werbepause laut Twitchs Markierung (Millisekunden seit 1970, 0: unbekannt) – für den Countdown */
+    val endsAt: Long = 0,
+    /** Werbung der eigenen Sitzung, die als gesehen gemeldet wurde (Ad-Spoofing; ohne die der Ersatz-Sitzungen) */
+    val spoofed: Int = 0,
 )
 
 /** Twitch-Wiedergabe für ExoPlayer: HLS über den Werbeblocker. */
@@ -45,12 +49,13 @@ object TwitchPlayer {
             _ads.update { s ->
                 when (e) {
                     TwitchAdBlock.Event.AdStart -> s.copy(blocked = s.blocked + 1)
-                    TwitchAdBlock.Event.AdEnd -> s.copy(masked = false, hold = false, bridge = false)
-                    is TwitchAdBlock.Event.Masked -> s.copy(masked = true, hold = e.hold)
-                    TwitchAdBlock.Event.Unmasked -> s.copy(masked = false, hold = false)
+                    TwitchAdBlock.Event.AdEnd -> s.copy(masked = false, hold = false, bridge = false, endsAt = 0)
+                    is TwitchAdBlock.Event.Masked -> s.copy(masked = true, hold = e.hold, endsAt = e.endsAt)
+                    TwitchAdBlock.Event.Unmasked -> s.copy(masked = false, hold = false, endsAt = 0)
                     is TwitchAdBlock.Event.Bridge -> s.copy(bridge = e.on)
                     is TwitchAdBlock.Event.BackupUsed -> s
-                    is TwitchAdBlock.Event.AdSpoofed -> s
+                    // nur die Werbung der eigenen Sitzung zählen – nicht die Start-Werbung der Ersatz-Sitzungen
+                    is TwitchAdBlock.Event.AdSpoofed -> if (e.backup) s else s.copy(spoofed = s.spoofed + 1)
                     is TwitchAdBlock.Event.Summary -> s
                 }
             }

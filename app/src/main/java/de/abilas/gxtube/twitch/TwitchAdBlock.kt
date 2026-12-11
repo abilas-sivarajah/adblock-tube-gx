@@ -4,6 +4,7 @@ import android.util.Log
 import de.abilas.gxtube.data.Http
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -13,6 +14,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.CookieJar
+import okhttp3.Credentials
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -20,12 +23,15 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.InetSocketAddress
 import java.nio.channels.ClosedByInterruptException
 import java.time.Instant
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import kotlin.math.abs
@@ -71,7 +77,15 @@ private fun interrupted(): InterruptedIOException {
  *    einer werbefreien Ersatz-Sitzung: sofort eine 360p-Brücke ("autoplay" als Android, sonst
  *    "picture-by-picture" als iOS), volle Qualität, sobald eine Sitzung zweimal (1,5 s auseinander)
  *    frei war.
- *  - Ist nichts werbefrei, ersetzen schwarze, stumme 1,024-s-Stücke ("hold") die Werbung.
+ *  - Ersatz-Sitzungen werden kurz nach dem Start geöffnet und außerhalb der Werbepausen sanft wachgehalten
+ *    ([Config.keepalive]): ihre eigene Start-Werbung ist dann vor der ersten Werbepause vorbei. Eine Ersatz-Sitzung
+ *    mit kurzer eigener Werbung bleibt offen und wird erneut angesehen ([Config.holdBackups]) – erst nach
+ *    [Config.rotateAfterAd] bekommt sie eine neue Geräte-ID und ein neues Token.
+ *  - Ist nichts werbefrei, ersetzen schwarze, stumme 1,024-s-Stücke ("hold") die Werbung – nie echte Live-Stücke,
+ *    wenn nur die Markierung der Werbung im Fenster steht.
+ *  - Playlist-Proxys: https://… liefert die Master-Playlist aus einem Land ohne Werbung (luminous.dev,
+ *    cdn-perfprod.com); httpproxy://[user:pass@]host:port ist ein HTTP-Proxy für Token, Master- und Media-Playlists
+ *    (nie für Videostücke oder das Twitch-Konto).
  *
  * Die Playlists holt [TwitchDataSource] hierüber; die Videostücke lädt ExoPlayer selbst.
  */
@@ -96,6 +110,10 @@ class TwitchAdBlock(
         val adCooldown: Long = 15000,
         /** die Brücken öfter fragen: jede Sekunde ohne sie ist schwarz */
         val lqAdCooldown: Long = 5000,
+        /** gehaltene Ersatz-Sitzungen mit Werbung so oft erneut ansehen (ohne neues Token), solange nichts werbefrei ist */
+        val heldRecheck: Long = 2500,
+        /** eine Ersatz-Sitzung erst nach so langer eigener Werbung erneuern (neue Geräte-ID, neues Token) */
+        val rotateAfterAd: Long = 35000,
         val errorCooldown: Long = 5000,
         val forbidden: Long = 300000,
         val stalled: Long = 10000,
@@ -114,41 +132,60 @@ class TwitchAdBlock(
         val spoofSettle: Long = 400,
         /** nach dem Start eines Streams: die ersten Ersatz-Sitzungen so viel später öffnen ([prewarm]) */
         val prewarmDelay: Long = 1500,
+        /** vorgewärmte Sitzungen außerhalb von Werbepausen so oft sanft auffrischen ([keepalive]) */
+        val keepaliveInterval: Long = 25000,
         /** ein Proxy, der versagt oder Werbung gezeigt hat, wird erst danach wieder gefragt */
         val proxyCooldown: Long = 20000,
         /** länger wartet der Player nicht auf den Proxy (sonst jetzt schwarz, beim nächsten Mal der Proxy) */
-        val proxyWait: Long = 2000,
-        /** Brücken kurz nach dem Start schon öffnen: die erste Werbepause wartet nicht auf Tokens */
+        val proxyWait: Long = 2500,
+        /** Brücken und erste volle Qualitäten kurz nach dem Start schon öffnen: die erste Werbepause wartet nicht auf Tokens */
         val prewarm: Boolean = true,
+        /** vorgewärmte Sitzungen außerhalb von Werbepausen wachhalten: ihre Start-Werbung ist vor der ersten Werbepause vorbei */
+        val keepalive: Boolean = true,
+        /** Ersatz-Sitzungen mit kurzer eigener Werbung offen halten und erneut ansehen, statt sie sofort wegzuwerfen */
+        val holdBackups: Boolean = true,
         /** angekündigte Werbung (nur ihre Markierung im Fenster) gleich melden */
         val earlySpoof: Boolean = true,
-        /** anonyme Ersatz-Sitzungen mit eigener Geräte-ID, nach Werbung eine neue */
+        /** anonyme Ersatz-Sitzungen mit eigener Geräte-ID, nach langer Werbung eine neue */
         val freshIdentity: Boolean = true,
-        /** volle Qualität der Reihe nach, dann die beiden 360p-Brücken (Android-, iOS-App) */
-        val backupTypes: List<String> = listOf("embed", "popout", "tv", "frontpage", "thunderdome", "mobile_web", "autoplay", "picture-by-picture"),
+        /**
+         * Ersatz-Sitzungen (Stand 12/2026), die saubersten zuerst; "<playerType>@<plattform>" fragt als andere App
+         * ("site@android" mit der Client-ID der Android-App), "tv" als TV-App. embed / picture-by-picture tragen oft Werbung.
+         */
+        val backupTypes: List<String> = listOf(
+            "channel_home_live", "dashboard", "mobile_feed@android", "popout", "site@android", "mobile_web", "tv", "site@ios",
+            "frontpage", "embed", "autoplay", "autoplay@ios", "picture-by-picture",
+        ),
     )
 
-    /** Playlist-Proxy: [mode] "off" | "fallback" (nur wenn keine eigene Sitzung werbefrei ist) | "always"; [urls] eigene Adressen, leer: luminous.dev. */
+    /**
+     * Playlist-Proxy: [mode] "off" | "fallback" (nur wenn keine eigene Sitzung werbefrei ist) | "always"; [urls] eigene
+     * Adressen (https://… oder httpproxy://[user:pass@]host:port), leer: luminous.dev und cdn-perfprod.com.
+     */
     data class Proxy(val mode: String = "off", val urls: String = "")
 
     sealed interface Event {
         data object AdStart : Event
         data object AdEnd : Event
-        data class Masked(val hold: Boolean) : Event
+        /** [endsAt]: Ende der Werbepause laut ihrer Markierung (Millisekunden seit 1970, 0: unbekannt) */
+        data class Masked(val hold: Boolean, val endsAt: Long = 0) : Event
         data object Unmasked : Event
         data class Bridge(val on: Boolean) : Event
         data class BackupUsed(val type: String) : Event
-        data class AdSpoofed(val id: String, val roll: String) : Event
+        /** [backup]: die eigene Werbung einer Ersatz-Sitzung (zählt nicht als Werbepause des Players) */
+        data class AdSpoofed(val id: String, val roll: String, val backup: Boolean = false) : Event
         /** Am Ende jeder Werbepause: wie lange, woher (Aktualisierungen je Quelle), wie oft schwarz / verdeckt */
         data class Summary(val ms: Long, val spoofed: Boolean, val sources: Map<String, Int>, val hold: Int, val masked: Int) : Event
     }
 
     private val T = config
-    private val lqTypes = config.backupTypes.filter { it in LQ_ALL }
-    private val hqTypes = config.backupTypes.filter { it !in LQ_ALL }
+    private val lqTypes = config.backupTypes.filter { isLq(it) }
+    private val hqTypes = config.backupTypes.filter { !isLq(it) }
 
     private val http = client.newBuilder().callTimeout(T.fetch, TimeUnit.MILLISECONDS).build()
     private val scanner = Executors.newCachedThreadPool { r -> Thread(r, "twitch-adblock").apply { isDaemon = true } }
+    /** Vorwärmen und Wachhalten: plant nur, die Anfragen laufen auf [scanner] */
+    private val timer get() = TIMER
 
     private val contexts = ConcurrentHashMap<String, Ctx>()
     /** Adresse einer Media-Playlist → Kanal und Variante, älteste zuerst (zum Aufräumen, siehe [cleanUp]) */
@@ -164,6 +201,8 @@ class TwitchAdBlock(
     private val proxyPaused = ConcurrentHashMap<String, Long>()
     @Volatile private var proxyGood: String? = null
     @Volatile private var proxyConf: Proxy? = null
+    /** httpproxy://-Adresse -> OkHttp über diesen Proxy (ohne Cookies) */
+    private val proxyClients = ConcurrentHashMap<String, OkHttpClient>()
 
     // ------------------------------------------------------------ Einstieg (aus TwitchDataSource)
 
@@ -182,13 +221,37 @@ class TwitchAdBlock(
         // Proxy "immer": die Master-Playlist vom Proxy (Werbeentscheidung seines Landes), sonst wie gewohnt
         if (usher?.login != null && proxyMode() == "always") {
             try {
-                val m = proxyMaster(usher.login)
-                registerMaster(usher, url, m.text)
-                Log.i(TAG, "Master-Playlist über den Proxy ${m.base}")
+                val m = proxyMaster(usher.login, url)
+                registerMaster(usher, url, m.text, m.httpProxy)
+                Log.i(TAG, "Master-Playlist über den Proxy ${proxyLabel(m.base)}")
                 return withoutAudioOnly(m.text).toByteArray()
             } catch (e: Exception) {
                 if (e.isInterruption()) throw interrupted()
                 Log.w(TAG, "Proxy: ${e.message}")
+            }
+        }
+        // Proxy "immer" mit einem HTTP-Proxy (httpproxy://): auch jede Media-Playlist kommt über ihn. Versagt er, pausiert
+        // er (T.proxyCooldown) – solange kommen sie direkt, sonst wartete jede Aktualisierung auf den hängenden Proxy.
+        if (media && proxyMode() == "always") {
+            val px = lookupVariant(url)?.first?.let { alwaysProxyOf(it) }
+            if (px != null) {
+                val pText = try {
+                    proxyFetchText(px, url)
+                } catch (e: Exception) {
+                    if (e.isInterruption()) throw interrupted()
+                    pauseProxy(px)
+                    Log.w(TAG, "Proxy ${proxyLabel(px)}: ${e.message}")
+                    null
+                }
+                if (pText != null) {
+                    return try {
+                        processMediaPlaylist(url, pText)
+                    } catch (e: Exception) {
+                        if (e.isInterruption() || Thread.currentThread().isInterrupted) throw interrupted()
+                        Log.w(TAG, "Playlist nicht umgeschrieben", e)
+                        pText
+                    }.toByteArray()
+                }
             }
         }
         val text = fetchText(url)
@@ -256,6 +319,41 @@ class TwitchAdBlock(
     }
 
     class HttpError(val code: Int) : IOException("HTTP $code")
+
+    /** Markiert eine Anfrage, die über den HTTP-Proxy [proxy] läuft (OkHttp-Tag, für Tests sichtbar). */
+    class ViaProxy(val proxy: String)
+
+    /** OkHttp über den HTTP-Proxy [base] (httpproxy://[user:pass@]host:port): ohne Cookies, Anmeldung am Proxy per Basic. */
+    private fun proxyClient(base: String): OkHttpClient = proxyClients.getOrPut(base) {
+        val p = parseHttpProxy(base) ?: throw IOException("ungültige Proxy-Adresse")
+        val b = http.newBuilder()
+            .proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, InetSocketAddress.createUnresolved(p.host, p.port)))
+            .cookieJar(CookieJar.NO_COOKIES)
+        if (p.user != null) {
+            val cred = Credentials.basic(p.user, p.password.orEmpty())
+            // OkHttp fragt vor dem Tunnel (CONNECT) schon einmal; ein zweites Mal mit derselben Anmeldung nicht
+            b.proxyAuthenticator { _, response ->
+                if (response.request.header("Proxy-Authorization") != null) null
+                else response.request.newBuilder().header("Proxy-Authorization", cred).build()
+            }
+        }
+        b.build()
+    }
+
+    /**
+     * Eine Playlist bzw. ein Token über den HTTP-Proxy [base] – nur zu Twitchs Token-, Usher- und Playlist-Adressen, nie
+     * mit dem Twitch-Konto (Authorization, Cookies, Integrity-Token).
+     */
+    private fun proxyFetchText(base: String, url: String, body: String? = null, headers: Map<String, String> = emptyMap()): String {
+        if (!isProxyTarget(url)) throw IOException("kein Twitch-Ziel für den Proxy")
+        val b = Request.Builder().url(url).header("User-Agent", Http.USER_AGENT).tag(ViaProxy::class.java, ViaProxy(base))
+        headers.forEach { (k, v) -> if (k.lowercase() !in PROXY_BLOCKED_HEADERS) b.header(k, v) }
+        if (body != null) b.post(body.toRequestBody("text/plain;charset=UTF-8".toMediaType()))
+        proxyClient(base).newCall(b.build()).execute().use { r ->
+            if (!r.isSuccessful) throw HttpError(r.code)
+            return r.body.string()
+        }
+    }
 
     // ------------------------------------------------------------ Playlists lesen
 
@@ -331,7 +429,14 @@ class TwitchAdBlock(
     ) {
         /** Proxy, von dem die Sitzung kommt */
         @Volatile var base: String? = null
-        var retryAt = 0L
+        /** HTTP-Proxy (httpproxy://), über den auch ihre Media-Playlists kommen */
+        @Volatile var httpProxy: String? = null
+        /** Geräte-/Sitzungs-ID und Client-ID, mit denen sie geöffnet wurde (für das Melden ihrer eigenen Werbung) */
+        var ident: Ident? = null
+        var clientId: String? = null
+        /** Seit wann sie ohne Unterbrechung Werbung hat (0: werbefrei) – [Config.rotateAfterAd] */
+        @Volatile var adSince = 0L
+        @Volatile var retryAt = 0L
         var cleanLooks = 0
         var firstClean = 0L
         var lastLook = 0L
@@ -343,6 +448,19 @@ class TwitchAdBlock(
         val sessions = ConcurrentHashMap<String, Session>()
         /** Gemeldete Werbung – das Melden kann im Hintergrund weiterlaufen, während der Player schon weiter ist */
         val spoofedAdIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        /** Gemeldete Werbung je Werbeblock (AD-SESSION-ID): das Ende des Blocks erst mit seiner letzten */
+        val spoofedPods = ConcurrentHashMap<String, MutableSet<String>>()
+        /** Wann der Player zuletzt seine Playlist geholt hat, welche Variante (fürs Wachhalten) */
+        @Volatile var lastNativeAt = System.currentTimeMillis()
+        @Volatile var lastWant: Variant? = null
+        /** Wachhalten ([Config.keepalive]): geplanter nächster Blick; [kaRun] gehört zum laufenden Plan */
+        val kaLock = Any()
+        var keepalive: ScheduledFuture<*>? = null
+        var kaRun: Any? = null
+        /** Die Master-Playlist mit dieser [gen] ist vorgewärmt (-1: keine) */
+        @Volatile var prewarmed = -1
+        /** Proxy "immer" über einen HTTP-Proxy: über ihn auch die eigenen Media-Playlists */
+        @Volatile var alwaysHttpProxy: String? = null
         /** 360p-Brücken, deren Anfrage noch läuft (hängt eine, wird sie nicht bei jeder Aktualisierung neu gefragt) */
         val lqBusy: MutableSet<String> = ConcurrentHashMap.newKeySet()
         val lock = Any()
@@ -353,7 +471,7 @@ class TwitchAdBlock(
         var adStats: AdStats? = null
         @Volatile var gen = 0
         var tl = Timeline("native:0")
-        var inAd = false
+        @Volatile var inAd = false
         var masked = false
         @Volatile var bridgeSince = 0L
         @Volatile var scan: Future<Backup?>? = null
@@ -378,6 +496,8 @@ class TwitchAdBlock(
         val parsed: Media,
         val text: String,
         val ads: Boolean,
+        /** Werbefrei, aber mit Resten einer beendeten Werbung im Fenster: nur ohne sie ausliefern */
+        val strip: Boolean,
         val lq: Boolean,
         val res: String,
         val want: Variant,
@@ -388,6 +508,9 @@ class TwitchAdBlock(
 
     private class Ident(val device: String, val session: String)
 
+    /** Die eigene Werbung einer Ersatz-Sitzung melden: anonym, mit ihrer Geräte-ID und Client-ID */
+    private class BackupSpoof(val ident: Ident?, val clientId: String?)
+
     private class AdStats(val start: Long) {
         val sources = LinkedHashMap<String, Int>()
         var hold = 0
@@ -395,7 +518,8 @@ class TwitchAdBlock(
         var spoofed = false
     }
 
-    internal class ProxyMaster(val base: String, val text: String, val variants: List<Variant>)
+    /** [httpProxy]: kam über einen HTTP-Proxy (httpproxy://) – über ihn auch die Media-Playlists */
+    internal class ProxyMaster(val base: String, val text: String, val variants: List<Variant>, val httpProxy: String? = null)
 
     /** Eine Variante aus der [gen]-ten Master-Playlist des Kanals [ctx] */
     private class VariantRef(val ctx: Ctx, val want: Variant, val gen: Int)
@@ -415,11 +539,16 @@ class TwitchAdBlock(
         return Regex("/vod/(?:v2/)?(\\d+)\\.m3u8").find(url)?.let { Usher("vod:${it.groupValues[1]}", null, it.groupValues[1]) }
     }
 
-    private fun registerMaster(u: Usher, url: String, text: String) {
+    private fun registerMaster(u: Usher, url: String, text: String, alwaysHttpProxy: String? = null) {
         val ctx = contexts.getOrPut(u.key) { Ctx(u.key, u.login, u.vod) }
         ctx.lastUsed = now()
+        stopKeepalive(ctx)
+        // ein Player: die warmen Sitzungen eines anderen Kanals brauchen keine Blicke mehr (zurück dort, startet processLive sie neu)
+        contexts.values.forEach { if (it !== ctx) stopKeepalive(it) }
         synchronized(ctx.lock) {
             ctx.usher = url
+            ctx.alwaysHttpProxy = alwaysHttpProxy
+            ctx.lastNativeAt = now()
             ctx.gen++
             ctx.nativeId = "native:${ctx.gen}"
             ctx.natLastSeq = null
@@ -427,6 +556,7 @@ class TwitchAdBlock(
             if (!ctx.tl.switched) ctx.tl = Timeline(ctx.nativeId)
             val list = parseVariants(text, url)
             ctx.variants = list
+            if (ctx.lastWant == null) ctx.lastWant = list.firstOrNull()
             synchronized(variantIndex) {
                 list.forEach { v ->
                     val ref = VariantRef(ctx, v, ctx.gen)
@@ -445,27 +575,88 @@ class TwitchAdBlock(
     }
 
     /**
-     * Kurz nach dem Start ([Config.prewarm]): die 360p-Brücken und die erste volle Qualität öffnen, damit die erste
-     * Werbepause nicht auf Tokens und Master-Playlists wartet. Ihre Playlists werden noch nicht geladen.
+     * Kurz nach dem Start ([Config.prewarm]): die ersten beiden 360p-Brücken und vollen Qualitäten öffnen, damit die erste
+     * Werbepause nicht auf Tokens und Master-Playlists wartet. Mit [Config.keepalive] bekommen die ersten (siehe
+     * [keepTypes]) gleich einen Blick und werden danach wachgehalten: Messungen (12/2026) zeigen, dass vorher geöffnete,
+     * aktive anonyme Sitzungen die meisten Werbepausen ohne Werbung überstehen – in einer Werbepause geöffnete fast nie.
      */
     private fun prewarm(ctx: Ctx, gen: Int) {
+        val warm = lqTypes.take(2) + hqTypes.take(2)
         runCatching {
-            scanner.execute {
-                try {
-                    Thread.sleep(T.prewarmDelay)
-                    for (type in lqTypes + hqTypes.take(1)) {
-                        if (ctx.gen != gen) return@execute
-                        val s = ctx.sessions[type]
-                        if (s != null && (s.variants != null || s.retryAt > now())) continue
-                        val fresh = runCatching { openSession(ctx, type, s) }.getOrNull() ?: continue
-                        val cur = ctx.sessions[type]
-                        if (ctx.gen == gen && (cur == null || cur.variants == null)) ctx.sessions[type] = fresh
+            timer.schedule({
+                if (ctx.gen != gen) return@schedule
+                for (type in warm) {
+                    val s = ctx.sessions[type]
+                    if (s != null && (s.variants != null || s.retryAt > now())) continue
+                    runCatching {
+                        scanner.execute {
+                            val fresh = runCatching { openSession(ctx, type, s) }.getOrNull() ?: return@execute
+                            if (ctx.gen != gen) return@execute
+                            val cur = ctx.sessions[type]
+                            if (cur == null || cur.variants == null) ctx.sessions[type] = fresh
+                            val want = ctx.lastWant
+                            if (T.keepalive && !ctx.inAd && want != null && type in keepTypes()) {
+                                runCatching { backupPlaylist(ctx, type, want, false) }
+                            }
+                        }
                     }
-                } catch (_: InterruptedException) {
                 }
-            }
+                ctx.prewarmed = gen
+                startKeepalive(ctx)
+            }, T.prewarmDelay, TimeUnit.MILLISECONDS)
         }
     }
+
+    /** Wachgehalten werden die erste Brücke und die erste volle Qualität. */
+    private fun keepTypes() = lqTypes.take(1) + hqTypes.take(1)
+
+    private fun stopKeepalive(ctx: Ctx) = synchronized(ctx.kaLock) {
+        ctx.keepalive?.cancel(false)
+        ctx.keepalive = null
+        ctx.kaRun = null
+    }
+
+    /**
+     * [Config.keepalive]: alle [Config.keepaliveInterval] ein Blick auf [keepTypes], außerhalb von Werbepausen. Eine
+     * Sitzung, die nach langer eigener Werbung erneuert wurde ([Config.rotateAfterAd]) oder versagt hat, wird nach ihrer
+     * Pause wieder geöffnet – so ist auch ihre neue Start-Werbung vor der nächsten Werbepause vorbei. Hält an, solange
+     * der Player nichts fragt (Pause, geschlossen); [processLive] startet es wieder.
+     */
+    private fun startKeepalive(ctx: Ctx) {
+        if (!T.keepalive || T.keepaliveInterval <= 0 || ctx.vod != null) return
+        synchronized(ctx.kaLock) {
+            if (ctx.keepalive == null) scheduleKeepalive(ctx, ctx.gen)
+        }
+    }
+
+    /** Nur mit [Ctx.kaLock] */
+    private fun scheduleKeepalive(ctx: Ctx, gen: Int) {
+        val run = Any()
+        ctx.kaRun = run
+        ctx.keepalive = runCatching { timer.schedule({ keepaliveTick(ctx, gen, run) }, T.keepaliveInterval, TimeUnit.MILLISECONDS) }.getOrNull()
+        if (ctx.keepalive == null) ctx.kaRun = null
+    }
+
+    private fun keepaliveTick(ctx: Ctx, gen: Int, run: Any) {
+        synchronized(ctx.kaLock) {
+            if (ctx.kaRun !== run) return // angehalten oder neu geplant
+            ctx.keepalive = null
+            ctx.kaRun = null
+            if (ctx.gen != gen || now() - ctx.lastNativeAt > max(20000L, T.keepaliveInterval * 3 / 2)) return
+            scheduleKeepalive(ctx, gen)
+        }
+        val want = ctx.lastWant ?: return
+        if (ctx.inAd) return
+        for (type in keepTypes()) runCatching { scanner.execute { runCatching { backupPlaylist(ctx, type, want, true) } } }
+    }
+
+    /** Nur für Tests: wird der Kanal [key] gerade wachgehalten? */
+    internal fun keepaliveForTest(key: String) = contexts[key]?.let { synchronized(it.kaLock) { it.keepalive != null } } == true
+
+    private val testCtx by lazy { Ctx("test", null, null) }
+
+    /** Nur für Tests: Werbung in [text] melden (immer derselbe Kanal, wie aufeinanderfolgende Playlists eines Streams) */
+    internal fun notifyAdCompleteForTest(text: String): Boolean = notifyAdComplete(testCtx, text)
 
     /**
      * Aufräumen, damit der Speicher nicht endlos wächst: nur die zuletzt benutzten [MAX_CHANNELS] Kanäle, je Kanal
@@ -475,7 +666,10 @@ class TwitchAdBlock(
      */
     private fun cleanUp(current: Ctx) {
         val drop = contexts.values.filter { it !== current }.sortedByDescending { it.lastUsed }.drop(MAX_CHANNELS - 1).toSet()
-        drop.forEach { contexts.remove(it.key, it) }
+        drop.forEach {
+            contexts.remove(it.key, it)
+            stopKeepalive(it)
+        }
         synchronized(variantIndex) {
             variantIndex.values.removeIf { it.ctx in drop || it.gen < it.ctx.gen - 1 }
             val it = variantIndex.values.iterator()
@@ -517,7 +711,7 @@ class TwitchAdBlock(
             return text
         }
         fallbackMasked = true
-        events(Event.Masked(hold = false))
+        events(Event.Masked(hold = false, endsAt = adEndsAt(text) ?: 0))
         return text
     }
 
@@ -525,9 +719,10 @@ class TwitchAdBlock(
 
     /**
      * Meldet Werbe-Impressionen und Quartile (1..4) sowie das Pod-Ende an Twitchs GraphQL-API,
-     * damit Twitch den Werbeblock für diese Sitzung vorzeitig als gesehen beendet.
+     * damit Twitch den Werbeblock für diese Sitzung vorzeitig als gesehen beendet. [backup]: die eigene Werbung einer
+     * Ersatz-Sitzung – immer anonym, mit deren Geräte-ID und Client-ID.
      */
-    private fun notifyAdComplete(ctx: Ctx?, text: String): Boolean {
+    private fun notifyAdComplete(ctx: Ctx?, text: String, backup: BackupSpoof? = null): Boolean {
         if (!adSpoofing || text.isEmpty()) return false
         val adLines = text.lineSequence().filter { line ->
             line.startsWith("#EXT-X-DATERANGE") &&
@@ -563,16 +758,26 @@ class TwitchAdBlock(
                 recentSpoofedAdIds.entries.minByOrNull { it.value }?.key?.let { recentSpoofedAdIds.remove(it) }
             }
 
+            val jwt = decodeJwtPayload(radToken)
+            fun jwtText(key: String) = (jwt?.get(key) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
+            fun first(vararg v: String?) = v.firstOrNull { !it.isNullOrEmpty() }
             val rollType = (attrs["X-TV-TWITCH-AD-ROLL-TYPE"] ?: "midroll").lowercase()
-            val adPos = (attrs["X-TV-TWITCH-AD-POD-POSITION"] ?: i.toString()).toIntOrNull() ?: 0
-            val dur = (attrs["X-TV-TWITCH-AD-DURATION"] ?: attrs["DURATION"] ?: attrs["X-TV-TWITCH-AD-POD-FILLED-DURATION"] ?: "30").toDoubleOrNull() ?: 30.0
+            val adPos = attrs["X-TV-TWITCH-AD-POD-POSITION"]?.toIntOrNull()?.takeIf { it >= 0 } ?: i
+            val dur = first(attrs["X-TV-TWITCH-AD-DURATION"], attrs["DURATION"], attrs["X-TV-TWITCH-AD-POD-FILLED-DURATION"], jwtText("duration"))
+                ?.toDoubleOrNull()?.takeIf { it > 0 } ?: 30.0
             val adDuration = max(1, dur.roundToInt())
+            // In echten Playlists heißt das Attribut X-TV-TWITCH-AD-AD-SESSION-ID (zweimal AD-)
+            val adSessionId = first(
+                attrs["X-TV-TWITCH-AD-AD-SESSION-ID"], attrs["X-TV-TWITCH-AD-SESSION-ID"], attrs["X-TV-TWITCH-AD-POD-ID"], jwtText("session"),
+            ).orEmpty()
+            val linePodLen = attrs["X-TV-TWITCH-AD-POD-LENGTH"]?.toIntOrNull()?.takeIf { it > 0 }
+            val thisPodLength = linePodLen ?: podLength
 
             fun makePacket(eventName: String, quartile: Int? = null, adTime: Int = 0): JsonObject {
                 val payload = buildJsonObject {
                     put("stitched", true)
                     put("ad_id", stitchedAdId)
-                    put("ad_session_id", attrs["X-TV-TWITCH-AD-SESSION-ID"] ?: attrs["X-TV-TWITCH-AD-POD-ID"] ?: "")
+                    put("ad_session_id", adSessionId)
                     put("roll_type", rollType)
                     put("creative_id", attrs["X-TV-TWITCH-AD-CREATIVE-ID"] ?: "")
                     put("order_id", attrs["X-TV-TWITCH-AD-ORDER-ID"] ?: "")
@@ -582,9 +787,11 @@ class TwitchAdBlock(
                     put("visible", true)
                     put("duration", adDuration)
                     put("ad_position", adPos)
-                    put("total_ads", podLength)
+                    put("total_ads", thisPodLength)
                     put("ad_time", adTime)
                     if (quartile != null) put("quartile", quartile)
+                    attrs["X-TV-TWITCH-AD-AD-FORMAT"]?.takeIf { it.isNotEmpty() }?.let { put("ad_format", it) }
+                    attrs["X-TV-TWITCH-AD-COMMERCIAL-ID"]?.takeIf { it.isNotEmpty() }?.let { put("commercial_id", it) }
                 }.toString()
                 return buildJsonObject {
                     put("operationName", "ClientSideAdEventHandling_RecordAdEvent")
@@ -604,49 +811,80 @@ class TwitchAdBlock(
                 }
             }
 
-            val isLastInPod = adPos + 1 >= podLength || i == adLines.lastIndex || (ctx != null && ctx.spoofedAdIds.size >= podLength)
+            // Gemeldete Werbung je Werbeblock: dessen Ende (pod_complete) erst mit der letzten
+            val podSet = ctx?.spoofedPods?.getOrPut(adSessionId.ifEmpty { "pod:$thisPodLength" }) { ConcurrentHashMap.newKeySet() }
+            podSet?.add(stitchedAdId)
+            val podDone = if (explicitPodLen > 0 || linePodLen != null) {
+                adPos + 1 >= thisPodLength || (podSet?.size ?: 0) >= thisPodLength
+            } else {
+                i == adLines.lastIndex
+            }
             val batch = buildJsonArray {
                 add(makePacket("video_ad_impression", adTime = 0))
                 add(makePacket("video_ad_quartile_complete", quartile = 1, adTime = (adDuration * 0.25).roundToInt()))
                 add(makePacket("video_ad_quartile_complete", quartile = 2, adTime = (adDuration * 0.5).roundToInt()))
                 add(makePacket("video_ad_quartile_complete", quartile = 3, adTime = (adDuration * 0.75).roundToInt()))
                 add(makePacket("video_ad_quartile_complete", quartile = 4, adTime = adDuration))
-                if (isLastInPod) add(makePacket("video_ad_pod_complete", adTime = adDuration))
+                if (podDone) add(makePacket("video_ad_pod_complete", adTime = adDuration))
             }.toString()
 
-            var ok = false
-            // RecordAdEvent ist eine Mutation des Web-Players: mit dem Login einer anderen App (TV) lehnt Twitch sie oft
-            // ab – dann zuerst die anonyme Meldung
-            val acc = TwitchApi.auth?.invoke()
-            val tries = when {
-                acc == null -> listOf(false)
-                acc.second == WEB_CLIENT -> listOf(true, false)
-                else -> listOf(false, true)
-            }
-            for (asViewer in tries) {
-                try {
-                    val respText = fetchText(GQL_URL, batch, gqlHeaders(asViewer = asViewer))
-                    val parsed = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(respText) }.getOrNull()
-                    fun JsonElement?.failed() = this !is JsonObject || (this["errors"] as? JsonArray)?.isNotEmpty() == true
-                    val hasError = when (parsed) {
-                        is JsonArray -> parsed.isEmpty() || parsed.any { it.failed() }
-                        is JsonObject -> parsed.failed()
-                        else -> true // keine Antwort, die man lesen kann: nicht als Erfolg werten
-                    }
-                    if (!hasError) {
-                        ok = true
-                        break
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Ad-Spoofing fehlgeschlagen: ${e.message}")
+            val tries: List<Boolean>
+            var parallel = false
+            if (backup != null) {
+                tries = listOf(false)
+            } else {
+                // RecordAdEvent ist eine Mutation des Web-Players: mit seinem Login zuerst angemeldet. Mit dem Login einer
+                // anderen App (TV) lehnt Twitch sie oft ab – dann zuerst die anonyme Meldung. Nennt das RADS-Token (JWT)
+                // einen angemeldeten Zuschauer, ist unklar, welchen Weg Twitch anrechnet: dann beide gleichzeitig, damit
+                // keiner auf den anderen wartet (T.spoofWait).
+                val acc = TwitchApi.auth?.invoke()
+                val webViewer = acc != null && (acc.second.isEmpty() || acc.second == WEB_CLIENT)
+                tries = when {
+                    acc == null -> listOf(false)
+                    webViewer -> listOf(true, false)
+                    else -> listOf(false, true)
                 }
+                parallel = acc != null && !webViewer && jwtText("viewer") != null
+            }
+            fun reportOnce(asViewer: Boolean): Boolean = try {
+                val headers = if (backup != null) gqlHeaders(false, backup.clientId, backup.ident) else gqlHeaders(asViewer = asViewer)
+                val parsed = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(fetchText(GQL_URL, batch, headers)) }.getOrNull()
+                fun JsonElement?.failed(): Boolean {
+                    if (this !is JsonObject) return true
+                    if ((this["errors"] as? JsonArray)?.isNotEmpty() == true) return true
+                    val error = ((this["data"] as? JsonObject)?.get("recordAdEvent") as? JsonObject)?.get("error")
+                    return error != null && error !is JsonNull
+                }
+                when (parsed) {
+                    is JsonArray -> parsed.isNotEmpty() && parsed.none { it.failed() }
+                    is JsonObject -> !parsed.failed()
+                    else -> false // keine Antwort, die man lesen kann: nicht als Erfolg werten
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Ad-Spoofing fehlgeschlagen: ${e.message}")
+                false
+            }
+            val ok = if (parallel) {
+                tries.map { asViewer -> scanner.submit<Boolean> { reportOnce(asViewer) } }.map { f ->
+                    try {
+                        f.get()
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        false
+                    } catch (_: Exception) {
+                        false
+                    }
+                }.any { it }
+            } else {
+                tries.any { reportOnce(it) } // nacheinander bis zum ersten Erfolg
             }
             if (ok) {
                 failedSpoofAt.remove(stitchedAdId)
                 spoofedAny = true
-                events(Event.AdSpoofed(stitchedAdId, rollType))
+                events(Event.AdSpoofed(stitchedAdId, rollType, backup != null))
             } else {
                 ctx?.spoofedAdIds?.remove(stitchedAdId)
+                podSet?.remove(stitchedAdId)
                 recentSpoofedAdIds.remove(stitchedAdId)
                 failedSpoofAt[stitchedAdId] = nowMs
                 if (failedSpoofAt.size > 50) {
@@ -661,6 +899,9 @@ class TwitchAdBlock(
 
     private fun processLive(ctx: Ctx, url: String, want: Variant, text: String): String {
         val tl = ctx.tl
+        ctx.lastNativeAt = now()
+        ctx.lastWant = want
+        if (ctx.prewarmed == ctx.gen) startKeepalive(ctx) // nach einer Pause wieder
         var curText = text
         var nat = parseMedia(curText, url)
         if (nat.segs.isEmpty() || nat.ended) return curText
@@ -690,7 +931,7 @@ class TwitchAdBlock(
                     val freshText: String
                     val freshNat: Media
                     try {
-                        freshText = fetchText(url)
+                        freshText = fetchNativeText(ctx, url)
                         freshNat = parseMedia(freshText, url)
                     } catch (e: Exception) {
                         if (e.isInterruption()) throw interrupted()
@@ -791,7 +1032,7 @@ class TwitchAdBlock(
         if (hq != null) picks += hq
         fun use(b: Backup, force: Boolean): String? {
             val before = ctx.tl.source
-            val out = serve(ctx, url, b.id, b.parsed, force = force) ?: return null
+            val out = serve(ctx, url, b.id, b.parsed, strip = b.strip, force = force) ?: return null
             if (before != b.id) {
                 Log.i(TAG, "Ersatz-Sitzung ${b.type} (${b.res})${if (force) " sofort" else ""}")
                 events(Event.BackupUsed(b.type))
@@ -802,6 +1043,9 @@ class TwitchAdBlock(
             unmask(ctx)
             return out
         }
+        // Vor Proxy und Schwarz: die gehaltenen Ersatz-Sitzungen mit Werbung noch einmal ansehen (ohne neue Tokens) –
+        // ist die kurze Start-Werbung einer vorbei, übernimmt sie den Rest einer langen Werbepause
+        if (picks.isEmpty() && T.holdBackups) picks += recheckHeldBackups(ctx, want, curType)
         // Letzte Möglichkeit vor Schwarz: der Playlist-Proxy (anderes Land, meist ohne Werbung) – erst jetzt, damit er
         // nicht erfährt, was geschaut wird, solange eine eigene Sitzung werbefrei ist
         if (picks.isEmpty() && proxyMode() != "off" && ctx.login != null) {
@@ -833,6 +1077,13 @@ class TwitchAdBlock(
 
         // Nichts werbefrei
         setBridge(ctx, false)
+        // Echte Live-Stücke (nur die Markierung einer Werbung steht im Fenster) nie durch Schwarz ersetzen
+        if (nat.segs.none { it.ad }) {
+            serve(ctx, url, nid, nat, strip = true, force = true)?.let { out ->
+                unmask(ctx)
+                return out
+            }
+        }
         if (canHold(ctx, want)) {
             // Neue Live-Stücke aus der eigenen Playlist, sonst schwarze Ersatz-Stücke
             val tl2 = ctx.tl
@@ -844,11 +1095,11 @@ class TwitchAdBlock(
                 unmask(ctx) // die Werbung ist vorbei, nur ihre Tags stehen noch in Twitchs Fenster
                 return live
             }
-            return mask(ctx, hold(ctx, url, nat), true)
+            return mask(ctx, hold(ctx, url, nat), curText, true)
         }
         // Beim Bisherigen bleiben, die Oberfläche deckt die Werbung ab
-        if (cur != null) serve(ctx, url, cur.id, cur.parsed)?.let { return mask(ctx, it, false) }
-        return mask(ctx, serve(ctx, url, nid, nat, force = true) ?: curText, false)
+        if (cur != null) serve(ctx, url, cur.id, cur.parsed)?.let { return mask(ctx, it, curText, false) }
+        return mask(ctx, serve(ctx, url, nid, nat, force = true) ?: curText, curText, false)
     }
 
     /** VODs: Die Playlist ist komplett, Werbestücke fallen einfach weg. */
@@ -908,6 +1159,7 @@ class TwitchAdBlock(
         if (!ctx.inAd) return
         ctx.inAd = false
         ctx.spoofedAdIds.clear()
+        ctx.spoofedPods.clear()
         events(Event.AdEnd)
         val st = ctx.adStats ?: return
         ctx.adStats = null
@@ -916,10 +1168,11 @@ class TwitchAdBlock(
         events(sum)
     }
 
-    private fun mask(ctx: Ctx, out: String, hold: Boolean): String {
+    /** [adText]: die eigene Playlist mit der Werbung (für das Ende der Werbepause laut Markierung, Countdown). */
+    private fun mask(ctx: Ctx, out: String, adText: String, hold: Boolean): String {
         ctx.adStats?.let { if (hold) it.hold++ else it.masked++ }
         ctx.masked = true
-        events(Event.Masked(hold))
+        events(Event.Masked(hold, adEndsAt(adText) ?: 0))
         return out
     }
 
@@ -982,13 +1235,15 @@ class TwitchAdBlock(
     /**
      * Ist die Werbung in dieser Playlist vorbei? Am Ende liegen wieder Live-Stücke (mindestens [need]),
      * hinter den Werbestücken – oder, wenn nur noch die Markierung der Werbung im Fenster steht, hinter
-     * deren Endzeit. Nach einer Start-Werbung lässt Twitch Werbestücke und Markierung minutenlang stehen.
+     * deren Endzeit bzw. hinter Twitchs Markierung der Rückkehr zu Live ([liveSourceAfterAd]). Nach einer
+     * Start-Werbung lässt Twitch Werbestücke und Markierung minutenlang stehen.
      */
     private fun adOver(p: Media, text: String, need: Int): Boolean {
         val segs = p.segs
         val live = segs.size - 1 - segs.indexOfLast { it.ad }
         if (live < max(1, need)) return false
         if (live < segs.size) return true
+        if (liveSourceAfterAd(text)) return true
         val end = adEndsAt(text) ?: return false
         val first = segs[0].pdt ?: return false
         return first >= end - 1000
@@ -1049,43 +1304,47 @@ class TwitchAdBlock(
         if (exp != null) min(exp * 1000 - 60000, now() + 15 * 60000) else null
     }.getOrNull() ?: (now() + 5 * 60000)
 
+    /** PlaybackAccessToken: die Abfrage selbst oder ([persisted]) die gespeicherte des Web-Players */
+    private fun tokenBody(variables: JsonObject, persisted: Boolean): String = buildJsonObject {
+        if (persisted) {
+            put("operationName", "PlaybackAccessToken")
+            put("variables", variables)
+            putJsonObject("extensions") {
+                putJsonObject("persistedQuery") {
+                    put("version", 1)
+                    put("sha256Hash", PAT_HASH)
+                }
+            }
+        } else {
+            put("operationName", "PlaybackAccessToken_Template")
+            put("query", TwitchApi.TOKEN_QUERY)
+            put("variables", variables)
+        }
+    }.toString()
+
     private fun getToken(ctx: Ctx, type: String): Token {
         val key = ctx.key + "|" + type
         tokens[key]?.let { if (it.until > now()) return it }
+        val pt = parseType(type)
         val variables = buildJsonObject {
             put("isLive", ctx.vod == null)
             put("login", ctx.login ?: "")
             put("isVod", ctx.vod != null)
             put("vodID", ctx.vod ?: "")
-            put("playerType", gqlPlayerType(type))
-            put("platform", platformOf(type))
+            put("playerType", pt.playerType)
+            put("platform", pt.platform)
         }
-        val clientId = if (type == "tv") TV_CLIENT else null
+        val clientId = pt.clientId
         val ident = identityFor(ctx, type)
         var lastError = "kein Token"
-        // Zuerst anonym; mit dem angemeldeten Konto nur, falls Twitch ablehnt (z. B. Sub-Only-Streams). Die TV-Sitzung nur
-        // mit einem Login der TV-App (ein Token gehört zu seiner App).
+        // Zuerst anonym; mit dem angemeldeten Konto nur, falls Twitch ablehnt (z. B. Sub-Only-Streams). Sitzungen einer
+        // anderen App (TV, Android) nur mit einem Login dieser App (ein Token gehört zu seiner Client-ID).
         for (asViewer in listOf(false, true)) {
             val acc = if (asViewer) TwitchApi.auth?.invoke() ?: break else null
             if (acc != null && clientId != null && acc.second != clientId) break
             // die Abfrage selbst; nimmt Twitch sie nicht (Fehler, kein Token): die gespeicherte des Web-Players
             for (persisted in listOf(false, true)) {
-                val body = buildJsonObject {
-                    if (persisted) {
-                        put("operationName", "PlaybackAccessToken")
-                        put("variables", variables)
-                        putJsonObject("extensions") {
-                            putJsonObject("persistedQuery") {
-                                put("version", 1)
-                                put("sha256Hash", PAT_HASH)
-                            }
-                        }
-                    } else {
-                        put("operationName", "PlaybackAccessToken_Template")
-                        put("query", TwitchApi.TOKEN_QUERY)
-                        put("variables", variables)
-                    }
-                }.toString()
+                val body = tokenBody(variables, persisted)
                 val json = kotlinx.serialization.json.Json.parseToJsonElement(fetchText(GQL_URL, body, gqlHeaders(asViewer, clientId, ident))).jsonObject
                 val data = json["data"] as? JsonObject
                 val t = (data?.get("streamPlaybackAccessToken") ?: data?.get("videoPlaybackAccessToken")) as? JsonObject
@@ -1107,8 +1366,10 @@ class TwitchAdBlock(
     }
 
     // ------------------------------------------------------------ Playlist-Proxy
-    // Nur Master-Playlists kommen vom Proxy: ohne Anmeldung, Cookies und Geräte-ID, und nur, wenn jede Adresse darin von
-    // Twitch ist (ein Proxy kann dem Player nichts anderes unterschieben).
+    // v1 (https://…): nur die Master-Playlist kommt vom Proxy (luminous.dev, cdn-perfprod.com).
+    // v2 (httpproxy://[user:pass@]host:port): ein HTTP-Proxy für das anonyme Token, die Master-Playlist und jede Media-
+    // Playlist. Immer ohne Anmeldung, Cookies und die eigene Geräte-ID, nie für Videostücke, und nur, wenn jede Adresse in
+    // der Master-Playlist von Twitch ist (ein Proxy kann dem Player nichts anderes unterschieben).
 
     /** Die Einstellung; hat sie sich geändert, fängt alles neu an. */
     private fun proxy(): Proxy {
@@ -1117,28 +1378,116 @@ class TwitchAdBlock(
             proxyConf = p
             proxyGood = null
             proxyPaused.clear()
-            contexts.values.forEach { it.sessions.remove("proxy") }
+            proxyClients.clear()
+            contexts.values.forEach {
+                it.sessions.remove("proxy")
+                it.alwaysHttpProxy = null
+            }
         }
         return p
     }
 
     private fun proxyMode(): String = proxy().mode.takeIf { it == "fallback" || it == "always" } ?: "off"
 
-    /** Der zuletzt funktionierende Proxy zuerst, sonst alle anderen gleichzeitig (die erste Antwort gewinnt). */
-    internal fun proxyMaster(login: String): ProxyMaster {
+    /** Proxy "immer" über einen HTTP-Proxy, der gerade nicht pausiert: über ihn auch die eigenen Media-Playlists. */
+    private fun alwaysProxyOf(ctx: Ctx): String? {
+        val px = ctx.alwaysHttpProxy ?: return null
+        if (proxyMode() != "always") return null
+        return px.takeIf { (proxyPaused[it] ?: 0L) <= now() }
+    }
+
+    /** Die eigene Media-Playlist noch einmal – mit Proxy "immer" über den HTTP-Proxy, versagt er, direkt. */
+    private fun fetchNativeText(ctx: Ctx, url: String): String {
+        alwaysProxyOf(ctx)?.let { px ->
+            try {
+                return proxyFetchText(px, url)
+            } catch (e: Exception) {
+                if (e.isInterruption()) throw interrupted()
+                pauseProxy(px)
+                Log.w(TAG, "Proxy ${proxyLabel(px)}: ${e.message}")
+            }
+        }
+        return fetchText(url)
+    }
+
+    /**
+     * Master-Playlist über einen HTTP-Proxy: ein anonymes Token (eigene Geräte-ID, kein Konto) und die Usher-Anfrage, beide
+     * durch den Proxy. [usherTemplate]: die Usher-Adresse des Players (Codecs, niedrige Latenz usw. passen dann).
+     */
+    private fun httpProxyMaster(base: String, login: String, usherTemplate: String?): ProxyMaster {
+        val ident = Ident(randomHex(32), randomHex(16))
+        val variables = buildJsonObject {
+            put("isLive", true)
+            put("login", login)
+            put("isVod", false)
+            put("vodID", "")
+            put("playerType", "site")
+            put("platform", "web")
+        }
+        val headers = mapOf("Client-ID" to WEB_CLIENT, "Device-ID" to ident.device, "X-Device-Id" to ident.device, "Client-Session-Id" to ident.session)
+        var tok: Pair<String, String>? = null
+        var error = "Proxy: kein Token"
+        // zuerst die gespeicherte Abfrage des Web-Players, dann die Abfrage selbst – auch, wenn die erste ganz scheitert
+        for (persisted in listOf(true, false)) {
+            val json = try {
+                kotlinx.serialization.json.Json.parseToJsonElement(proxyFetchText(base, GQL_URL, tokenBody(variables, persisted), headers)) as? JsonObject
+            } catch (e: Exception) {
+                if (e.isInterruption()) throw interrupted()
+                error = "Proxy: ${e.message ?: e}"
+                continue
+            }
+            val t = (json?.get("data") as? JsonObject)?.get("streamPlaybackAccessToken") as? JsonObject
+            val auth = t?.get("authorization") as? JsonObject
+            if ((auth?.get("isForbidden") as? JsonPrimitive)?.contentOrNull == "true") {
+                throw IOException("Proxy: forbidden ${(auth["forbiddenReasonCode"] as? JsonPrimitive)?.contentOrNull.orEmpty()}")
+            }
+            val value = (t?.get("value") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
+            val sig = (t?.get("signature") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
+            if (value != null && sig != null) {
+                tok = value to sig
+                break
+            }
+        }
+        val (value, sig) = tok ?: throw IOException(error)
+        val ch = java.net.URLEncoder.encode(login, "UTF-8").replace("+", "%20")
+        val u = (usherTemplate?.toHttpUrlOrNull()
+            ?: ("https://usher.ttvnw.net/api/channel/hls/$ch.m3u8?allow_source=true&allow_audio_only=true&fast_bread=true" +
+                "&player_backend=mediaplayer&playlist_include_framerate=true&reassignments_supported=true&supported_codecs=h264").toHttpUrlOrNull()
+            ?: throw IOException("ungültiger Kanal")).newBuilder()
+        u.setQueryParameter("sig", sig)
+        u.setQueryParameter("token", value)
+        u.setQueryParameter("p", Random.nextInt(10_000_000).toString())
+        u.setQueryParameter("play_session_id", randomHex(32))
+        val href = u.build().toString()
+        val text = proxyFetchText(base, href)
+        if (!trustedMaster(text)) throw IOException("keine Twitch-Playlist")
+        val variants = parseVariants(text, href)
+        if (variants.isEmpty()) throw IOException("keine Varianten")
+        return ProxyMaster(base, text, variants, httpProxy = base)
+    }
+
+    /**
+     * Der zuletzt funktionierende Proxy zuerst, sonst alle anderen gleichzeitig (die erste Antwort gewinnt).
+     * [usherTemplate]: die Usher-Adresse des Players (für HTTP-Proxys).
+     */
+    internal fun proxyMaster(login: String, usherTemplate: String? = null): ProxyMaster {
         val t = now()
         val usable = parseProxyUrls(proxy().urls).filter { (proxyPaused[it] ?: 0L) <= t }
         if (usable.isEmpty()) throw IOException("Proxys pausieren")
         fun ask(base: String): ProxyMaster? = try {
-            val url = proxyMasterUrl(base, login)
-            val text = fetchText(url)
-            if (!trustedMaster(text)) throw IOException("keine Twitch-Playlist")
-            val variants = parseVariants(text, url)
-            if (variants.isEmpty()) throw IOException("keine Varianten")
-            ProxyMaster(base, text, variants)
+            if (isHttpProxy(base)) {
+                httpProxyMaster(base, login, usherTemplate)
+            } else {
+                val url = proxyMasterUrl(base, login)
+                val text = fetchText(url)
+                if (!trustedMaster(text)) throw IOException("keine Twitch-Playlist")
+                val variants = parseVariants(text, url)
+                if (variants.isEmpty()) throw IOException("keine Varianten")
+                ProxyMaster(base, text, variants)
+            }
         } catch (e: Exception) {
             if (e.isInterruption()) throw interrupted()
-            Log.d(TAG, "Proxy $base: ${e.message}")
+            Log.d(TAG, "Proxy ${proxyLabel(base)}: ${e.message}")
             proxyPaused[base] = now() + T.proxyCooldown
             null
         }
@@ -1165,9 +1514,12 @@ class TwitchAdBlock(
 
     private fun openSession(ctx: Ctx, type: String, old: Session?): Session {
         if (type == "proxy") {
-            val m = proxyMaster(ctx.login ?: throw IOException("kein Kanal"))
+            val m = proxyMaster(ctx.login ?: throw IOException("kein Kanal"), ctx.usher)
             val id = synchronized(this) { ++sessionSeq }
-            return Session(id, type, m.variants, old?.errors ?: 0, old?.last).also { it.base = m.base }
+            return Session(id, type, m.variants, old?.errors ?: 0, old?.last).also {
+                it.base = m.base
+                it.httpProxy = m.httpProxy
+            }
         }
         val token = getToken(ctx, type)
         // Wie die eigene Anfrage des Players – Codecs, niedrige Latenz usw. passen dann
@@ -1180,8 +1532,16 @@ class TwitchAdBlock(
         val variants = parseVariants(fetchText(href), href)
         if (variants.isEmpty()) throw IOException("keine Varianten")
         val id = synchronized(this) { ++sessionSeq }
-        return Session(id, type, variants, old?.errors ?: 0, old?.last)
+        return Session(id, type, variants, old?.errors ?: 0, old?.last).also {
+            it.ident = ctx.ids[type]
+            it.clientId = parseType(type).clientId
+        }
     }
+
+    /** Für Logs: der Proxy ohne Anmeldedaten */
+    private fun proxyLabel(base: String): String =
+        if (isHttpProxy(base)) base.replace(Regex("^httpproxy://([^@/]*@)?", RegexOption.IGNORE_CASE), "").substringBefore('/')
+        else base.toHttpUrlOrNull()?.host ?: base
 
     /** Der Proxy steht in einem Land ohne Werbung: Ein werbefreier Blick genügt. */
     private fun proven(s: Session) = isLq(s.type) || s.type == "proxy" || s.trusted || (s.cleanLooks >= 2 && now() - s.firstClean >= T.proof)
@@ -1215,37 +1575,67 @@ class TwitchAdBlock(
                     fail(ctx, type, sess, "kein passender Codec (${want.family})", T.forbidden)
                     return null
                 }
-                val text = fetchText(v.uri)
+                val text = sess.httpProxy?.let { proxyFetchText(it, v.uri) } ?: fetchText(v.uri)
                 val parsed = parseMedia(text, v.uri)
                 if (parsed.segs.isEmpty() || parsed.ended) throw IOException("leere Playlist")
                 learnFormat(ctx, parsed.segs, own = false)
-                val ads = hasAds(text)
-                sess.lastLook = now()
+                val rawAds = hasAds(text)
+                val segAds = parsed.segs.any { it.ad }
+                // Ist die eigene Werbung der Ersatz-Sitzung vorbei – Live-Stücke wieder am Ende oder nur noch die Markierung
+                // einer beendeten Werbung (Endzeit vorbei, Rückkehr zu Live) –, ist sie gleich nutzbar, ohne die Reste.
+                // Die Markierung einer angekündigten oder laufenden Werbung zählt als Werbung, genau wie bei der eigenen
+                // Sitzung: sonst wechselte der Player aus voller Qualität auf eine 360p-Brücke mit derselben Markierung.
+                val over = (rawAds || segAds) && adOver(parsed, text, 1)
+                val ads = (rawAds || segAds) && !over
+                val strip = !ads && (rawAds || segAds)
+                val lookedAt = now()
+                sess.lastLook = lookedAt
                 sess.errors = 0
                 if (ads) {
                     sess.cleanLooks = 0
                     sess.trusted = false
-                    sess.retryAt = now() + when {
+                    if (sess.adSince == 0L) sess.adSince = lookedAt
+                    // die eigene Werbung der Ersatz-Sitzung melden (anonym, mit ihrer Geräte-ID), im Hintergrund
+                    if (adSpoofing && type != "proxy") {
+                        val spoof = BackupSpoof(sess.ident, sess.clientId)
+                        runCatching { scanner.execute { runCatching { notifyAdComplete(ctx, text, spoof) } } }
+                    }
+                    sess.retryAt = lookedAt + when {
                         type == "proxy" -> T.proxyCooldown
                         isLq(type) -> T.lqAdCooldown
                         else -> T.adCooldown
                     }
                     sess.last = "werbung"
-                    // beim nächsten Mal eine neue Sitzung: ein anderer Proxy bzw. ([Config.freshIdentity]) eine andere Geräte-ID
-                    if (type == "proxy") pauseProxy(sess.base)
-                    if (type == "proxy" || newIdentity(ctx, type)) sess.variants = null
+                    // Eine Ersatz-Sitzung mit kurzer Start-Werbung offen halten, statt sie gleich wegzuwerfen (die neue hätte
+                    // wieder Start-Werbung) – erst nach T.rotateAfterAd eine neue Sitzung mit ([Config.freshIdentity]) neuer
+                    // Geräte-ID; ein Proxy mit Werbung gleich: beim nächsten Mal ein anderer
+                    val holdSession = type != "proxy" && T.holdBackups && T.rotateAfterAd > 0 && !(isLq(type) && T.lqAdCooldown == 0L)
+                    if (type == "proxy") {
+                        pauseProxy(sess.base)
+                        sess.variants = null
+                        sess.httpProxy = null
+                        sess.adSince = 0
+                    } else if (!holdSession || lookedAt - sess.adSince >= T.rotateAfterAd) {
+                        if (newIdentity(ctx, type)) {
+                            sess.variants = null
+                            sess.adSince = 0
+                        }
+                    }
                 } else {
-                    if (sess.cleanLooks == 0) sess.firstClean = sess.lastLook
+                    if (sess.cleanLooks == 0) sess.firstClean = lookedAt
                     sess.cleanLooks++
+                    sess.adSince = 0
                     sess.retryAt = 0
                     sess.last = "frei"
                 }
-                return Backup(type, "$type:${sess.id}", sess, parsed, text, ads, isLq(type), v.res, want, !ads && proven(sess))
+                return Backup(type, "$type:${sess.id}", sess, parsed, text, ads, strip, isLq(type), v.res, want, !ads && proven(sess))
             } catch (e: Exception) {
                 // abgebrochen (Kanalwechsel): die Sitzung ist nicht kaputt – nicht als Fehler zählen
                 if (e.isInterruption()) throw interrupted()
                 if (!fresh) { // die alte Sitzung ist abgelaufen: einmal mit einer neuen
                     s!!.variants = null
+                    s!!.httpProxy = null
+                    s!!.adSince = 0
                     return@repeat
                 }
                 val msg = e.message ?: e.toString()
@@ -1266,7 +1656,38 @@ class TwitchAdBlock(
         return if (b != null && !b.ads && b.proven) b else null
     }
 
-    /** Die vollen Qualitäten nacheinander durchsehen (immer nur eine Suche zugleich). */
+    /**
+     * Die gehaltenen Ersatz-Sitzungen mit Werbung noch einmal ansehen (ohne neue Tokens), wenn sonst nichts werbefrei ist:
+     * Ist die kurze Start-Werbung einer vorbei, übernimmt sie den Rest einer langen Werbepause. Volle Qualität zuerst,
+     * dann die am längsten nicht angesehenen; höchstens drei zugleich.
+     */
+    private fun recheckHeldBackups(ctx: Ctx, want: Variant, exclude: String?): List<Backup> {
+        if (!T.holdBackups) return emptyList()
+        val t = now()
+        val candidates = T.backupTypes.mapNotNull { ctx.sessions[it] }.filter { s ->
+            s.type != exclude && s.type != "proxy" && s.variants != null && s.last == "werbung" &&
+                (s.stalledAt == 0L || t - s.stalledAt >= T.stalled) && t - s.lastLook >= T.heldRecheck
+        }.sortedWith(compareBy<Session> { if (isLq(it.type)) 1 else 0 }.thenBy { it.lastLook })
+        val held = ArrayList<Session>(3)
+        for (s in candidates) {
+            if (held.size >= 3) break
+            if (isLq(s.type) && !ctx.lqBusy.add(s.type)) continue // eine hängende Brücke nicht doppelt fragen
+            held += s
+        }
+        if (held.isEmpty()) return emptyList()
+        val tasks = held.map { s ->
+            {
+                try {
+                    backupPlaylist(ctx, s.type, want, false)
+                } finally {
+                    if (isLq(s.type)) ctx.lqBusy.remove(s.type)
+                }
+            }
+        }
+        return race(tasks).firstGood(min(T.search, T.fetch)) { !it.ads }.filter { !it.ads }
+    }
+
+    /** Die vollen Qualitäten in kleinen Gruppen gleichzeitig durchsehen (immer nur eine Suche zugleich). */
     private fun searchHq(ctx: Ctx, want: Variant, exclude: String?): Future<Backup?>? {
         ctx.scan?.let { if (!it.isDone) return it }
         if (ctx.bridgeSince != 0L && now() - ctx.bridgeSince < T.hqDwell) return null
@@ -1276,9 +1697,9 @@ class TwitchAdBlock(
         )
         val f = scanner.submit<Backup?> {
             try {
-                for (type in order) {
-                    val b = backupPlaylist(ctx, type, want, true)
-                    if (b != null && !b.ads) return@submit b
+                for (group in order.chunked(HQ_BATCH)) {
+                    val got = race(group.map { type -> { backupPlaylist(ctx, type, want, true) } }).firstGood(T.fetch) { !it.ads }
+                    got.firstOrNull { !it.ads }?.let { return@submit it }
                 }
                 null
             } catch (_: Exception) {
@@ -1466,26 +1887,102 @@ class TwitchAdBlock(
         }
         val sharedDeviceId: String = randomHex(32)
         val sharedSessionId: String = randomHex(16)
-        /** Nur 360p, aber schnell und meist werbefrei – zwei getrennte Sitzungen, damit eine Werbung nicht beide trifft */
-        private val LQ_ALL = listOf("autoplay", "picture-by-picture")
-        private fun isLq(type: String) = type in LQ_ALL
+        /** Ein Zeitgeber für alle (er plant nur, nichts darauf blockiert) */
+        private val TIMER = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "twitch-adblock-timer").apply { isDaemon = true } }
+        /** So viele volle Qualitäten fragt die Suche gleichzeitig ([searchHq]) */
+        private const val HQ_BATCH = 3
         /**
          * "tv" ist kein Player-Typ von Twitch: die "site"-Sitzung, wie die TV-App sie anfragt (eigene Client-ID, die kein
          * Integrity-Token braucht) – Twitch entscheidet Werbung auch nach App
          */
         const val TV_CLIENT = "ue6666qo983tsx6so1t0vnawi233wa"
-        private fun gqlPlayerType(type: String) = if (type == "tv") "site" else type
+        /** Client-ID der Android-App von Twitch ("site@android") */
+        const val ANDROID_CLIENT = "kd1unb4b3q4t58fwlpcbzcbnm76a8fp"
+        /** Nur 360p, aber schnell und meist werbefrei – getrennte Sitzungen (Android, iOS), damit eine Werbung nicht alle trifft */
+        private val LQ_BASE = listOf("autoplay", "picture-by-picture")
+
+        /** Player-Typ, Plattform und Client-ID (null: die des Web-Players) einer Ersatz-Sitzung; [lq]: nur 360p (Brücke) */
+        internal data class PlayerType(val playerType: String, val platform: String, val clientId: String?, val lq: Boolean)
+
+        /**
+         * "<playerType>@<plattform>" fragt als andere App ("mobile_feed@android", "site@android" mit der Client-ID der
+         * Android-App, "autoplay@ios"); "tv" ist die "site"-Sitzung der TV-App. Ohne "@": die Brücken als Android-
+         * ("autoplay") bzw. iOS-App ("picture-by-picture"), alles andere als Web.
+         */
+        internal fun parseType(type: String): PlayerType {
+            if (type == "tv") return PlayerType("site", "web", TV_CLIENT, false)
+            val at = type.indexOf('@')
+            if (at > 0) {
+                val pt = type.substring(0, at)
+                val pl = type.substring(at + 1)
+                return PlayerType(pt, pl, if (pt == "site" && pl == "android") ANDROID_CLIENT else null, pt in LQ_BASE)
+            }
+            val platform = when (type) {
+                "autoplay" -> "android"
+                "picture-by-picture" -> "ios"
+                else -> "web"
+            }
+            return PlayerType(type, platform, null, type in LQ_BASE)
+        }
+
+        private fun isLq(type: String) = parseType(type).lq
         /** Gespeicherte Abfrage des Web-Players für PlaybackAccessToken – falls Twitch die Abfrage selbst nicht annimmt */
         const val PAT_HASH = "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9"
 
         /** Playlist-Proxys (wie streamlink-ttvlol / Xtra): holen den Stream aus einem Land, in dem Twitch keine Werbung zeigt */
-        val DEFAULT_PROXIES = listOf("https://eu.luminous.dev", "https://eu2.luminous.dev", "https://eu3.luminous.dev", "https://as.luminous.dev")
+        val DEFAULT_PROXIES = listOf("https://eu.luminous.dev", "https://eu2.luminous.dev", "https://as.luminous.dev", "https://lb-as.cdn-perfprod.com")
 
-        /** Proxy-Adressen aus der Einstellung (Leerzeichen, Komma, Semikolon) – nur https, sonst ginge der Kanal offen durchs Netz */
+        private val PROXY_URL = Regex("^(https|httpproxy)://[^/\\s]+", RegexOption.IGNORE_CASE)
+
+        /**
+         * Proxy-Adressen aus der Einstellung (Leerzeichen, Komma, Semikolon): https://… (Playlist-Proxy) oder
+         * httpproxy://[user:pass@]host:port (HTTP-Proxy) – kein http://, sonst ginge der Kanal offen durchs Netz.
+         */
         fun parseProxyUrls(text: String?): List<String> =
             (text ?: "").split(Regex("[\\s,;]+")).map { it.trim() }
-                .filter { Regex("^https://[^/\\s]+", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+                .filter { PROXY_URL.containsMatchIn(it) }
                 .ifEmpty { DEFAULT_PROXIES }
+
+        fun isHttpProxy(base: String) = Regex("^httpproxy://[^/\\s]+", RegexOption.IGNORE_CASE).containsMatchIn(base)
+
+        /** Ein HTTP-Proxy aus der Einstellung: Host, Port (ohne Angabe 8080), Anmeldung */
+        data class HttpProxy(val host: String, val port: Int, val user: String?, val password: String?)
+
+        /** httpproxy://[user:pass@]host[:port] zerlegen (IPv6 in eckigen Klammern) – null: keine gültige Adresse. */
+        fun parseHttpProxy(raw: String): HttpProxy? {
+            val s = raw.trim()
+            if (!s.startsWith("httpproxy://", ignoreCase = true)) return null
+            val authority = s.substring(12).split('/', '?', '#')[0]
+            val at = authority.lastIndexOf('@')
+            val userInfo = if (at >= 0) authority.substring(0, at) else null
+            val hostPort = authority.substring(at + 1)
+            val m = Regex("^(\\[[0-9a-fA-F:.]+]|[^:\\[\\]\\s]+)(?::(\\d{1,5}))?$").matchEntire(hostPort) ?: return null
+            val host = m.groupValues[1].removePrefix("[").removeSuffix("]")
+            if (host.isEmpty()) return null
+            val port = m.groupValues[2].takeIf { it.isNotEmpty() }?.toIntOrNull() ?: 8080
+            if (port !in 1..65535) return null
+            fun decode(x: String) = runCatching { java.net.URLDecoder.decode(x.replace("+", "%2B"), "UTF-8") }.getOrDefault(x)
+            val user = userInfo?.substringBefore(':')?.takeIf { it.isNotEmpty() }?.let(::decode)
+            val password = userInfo?.takeIf { it.contains(':') }?.substringAfter(':')?.takeIf { it.isNotEmpty() }?.let(::decode)
+            return HttpProxy(host, port, user, password)
+        }
+
+        private val PROXY_TARGETS = listOf(
+            Regex("^gql\\.twitch\\.tv$", RegexOption.IGNORE_CASE),
+            Regex("^usher\\.ttvnw\\.net$", RegexOption.IGNORE_CASE),
+            Regex("^[a-z0-9-]+\\.playlist\\.(?:ttvnw|live-video)\\.net$", RegexOption.IGNORE_CASE),
+            Regex("^video-weaver\\.[a-z0-9-]+\\.hls\\.(?:ttvnw|live-video)\\.net$", RegexOption.IGNORE_CASE),
+        )
+
+        /** Kopfzeilen, die nie über einen HTTP-Proxy gehen (Konto, Cookies) */
+        private val PROXY_BLOCKED_HEADERS = setOf("authorization", "cookie", "client-integrity", "proxy-authorization")
+
+        /** Über einen HTTP-Proxy nur Twitchs Token-, Usher- und Playlist-Adressen über HTTPS – nie Videostücke oder anderes. */
+        fun isProxyTarget(url: String): Boolean {
+            val u = url.toHttpUrlOrNull() ?: return false
+            if (u.scheme != "https" || PROXY_TARGETS.none { it.matches(u.host) }) return false
+            return !u.host.equals("gql.twitch.tv", true) || u.encodedPath == "/gql"
+        }
 
         /** Master-Playlist beim Proxy: "{channel}" in der Adresse oder …/live/<kanal> */
         fun proxyMasterUrl(base: String, login: String): String {
@@ -1501,7 +1998,8 @@ class TwitchAdBlock(
             val u = uri.toHttpUrlOrNull() ?: return false
             return u.scheme == "https" && TWITCH_HOST.containsMatchIn(u.host)
         }
-        private val TWITCH_HOST = Regex("(^|\\.)(ttvnw\\.net|twitch\\.tv)$", RegexOption.IGNORE_CASE)
+        /** live-video.net: Twitchs neuere Playlist- und Video-Adressen (Amazon IVS), auch in Usher-Master-Playlists */
+        private val TWITCH_HOST = Regex("(^|\\.)(ttvnw\\.net|live-video\\.net|twitch\\.tv)$", RegexOption.IGNORE_CASE)
 
         /** Jede Adresse in der Master-Playlist absolut und von Twitch – so darf sie unverändert zum Player. */
         fun trustedMaster(text: String): Boolean {
@@ -1519,13 +2017,6 @@ class TwitchAdBlock(
                 }
             }
             return any
-        }
-
-        /** Twitch entscheidet Werbung auch nach Plattform: die Brücken als Android- bzw. iOS-App */
-        private fun platformOf(type: String) = when (type) {
-            "autoplay" -> "android"
-            "picture-by-picture" -> "ios"
-            else -> "web"
         }
 
         private val AD_TEXT = Regex(
@@ -1588,6 +2079,32 @@ class TwitchAdBlock(
                 end = max(end, start + (dur * 1000).toLong())
             }
             return end.takeIf { it > 0 }
+        }
+
+        /**
+         * Nach einer Werbung setzt Twitch eine Markierung mit X-TV-TWITCH-STREAM-SOURCE="live" – die Stücke und Tags der
+         * beendeten Werbung bleiben aber noch etwa 30 s im Fenster. Steht so eine Markierung hinter der letzten Werbung?
+         */
+        fun liveSourceAfterAd(text: String): Boolean {
+            var lastAd = 0L
+            var lastLive = 0L
+            for (line in text.lineSequence()) {
+                if (!line.startsWith("#EXT-X-DATERANGE")) continue
+                val start = AD_START.find(line)?.groupValues?.get(1)?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() } ?: continue
+                if (line.contains("stitched-ad")) lastAd = max(lastAd, start)
+                else if (line.contains("X-TV-TWITCH-STREAM-SOURCE=\"live\"")) lastLive = max(lastLive, start)
+            }
+            return lastAd > 0 && lastLive > lastAd
+        }
+
+        /** Der Inhalt eines JWT (das RADS-Token der Werbung): Zuschauer, Sitzung, Dauer – null: kein JWT. */
+        fun decodeJwtPayload(token: String?): JsonObject? {
+            val parts = token?.split('.') ?: return null
+            if (parts.size < 2 || parts[1].isEmpty()) return null
+            return runCatching {
+                val b64 = parts[1].replace('+', '-').replace('/', '_').trimEnd('=')
+                kotlinx.serialization.json.Json.parseToJsonElement(String(Base64.getUrlDecoder().decode(b64), Charsets.UTF_8)) as? JsonObject
+            }.getOrNull()
         }
 
         fun hasAds(text: String): Boolean {

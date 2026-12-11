@@ -190,11 +190,11 @@ fun SettingsScreen() {
             }
             item { ChoiceRow("Werbefreier Proxy", proxyModes[s.twitchProxyMode] ?: s.twitchProxyMode) { dialog = "twitch-proxy" } }
             if (s.twitchProxyMode != "off") {
-                item { ChoiceRow("Proxy-Adressen", s.twitchProxyUrl.ifBlank { "luminous.dev (eu, eu2, eu3, as)" }) { dialog = "twitch-proxy-url" } }
+                item { ChoiceRow("Proxy-Adressen", s.twitchProxyUrl.ifBlank { "luminous.dev & cdn-perfprod" }) { dialog = "twitch-proxy-url" } }
             }
             item {
                 Text(
-                    "Der Proxy holt die Stream-Playlist über einen Server in einem Land ohne Twitch-Werbung. Über ihn laufen nur die Playlists – das Video, dein Konto und deine Geräte-ID nie. Er sieht aber, welchen Kanal du schaust. „Als Notlösung“ fragt ihn nur, wenn keine eigene Sitzung werbefrei ist.",
+                    "Der Proxy holt die Stream-Playlist über einen Server in einem Land ohne Twitch-Werbung. Über ihn laufen nur die Playlists – das Video, dein Konto und deine Geräte-ID nie. Er sieht aber, welchen Kanal du schaust. „Als Notlösung“ fragt ihn nur, wenn keine eigene Sitzung werbefrei ist. Eigener HTTP-Proxy (z. B. TTV LOL PRO v2): httpproxy://host:port.",
                     fontSize = 13.sp,
                     color = Yt.colors.textSecondary,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
@@ -329,7 +329,7 @@ fun SettingsScreen() {
                 text = {
                     Column {
                         Text(
-                            "Leer: luminous.dev. Mehrere mit Leerzeichen trennen; „{channel}“ steht für den Kanal, sonst …/live/<kanal>. Nur https.",
+                            "Leer: luminous.dev & cdn-perfprod. Mehrere mit Leerzeichen trennen. https://… ist ein Playlist-Proxy („{channel}“ steht für den Kanal, sonst …/live/<kanal>); httpproxy://[user:pass@]host:port ist ein HTTP-Proxy für alle Playlists (z. B. TTV LOL PRO v2 oder ein eigener) – das Video kommt immer direkt.",
                             fontSize = 13.sp,
                             color = Yt.colors.textSecondary,
                         )
@@ -337,7 +337,7 @@ fun SettingsScreen() {
                         OutlinedTextField(
                             value = text,
                             onValueChange = { text = it.take(500) },
-                            placeholder = { Text("https://eu.luminous.dev") },
+                            placeholder = { Text("httpproxy://host:port oder https://eu.luminous.dev") },
                             modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                         )
                     }
@@ -345,8 +345,8 @@ fun SettingsScreen() {
                 confirmButton = {
                     TextButton(onClick = {
                         dialog = null
-                        // nur https-Adressen behalten (wie der Werbeblocker sie liest)
-                        val clean = text.split(Regex("[\\s,;]+")).filter { it.startsWith("https://", ignoreCase = true) && it.length > 8 }.joinToString(" ")
+                        // nur https://- und httpproxy://-Adressen behalten (wie der Werbeblocker sie liest)
+                        val clean = text.split(Regex("[\\s,;]+")).filter { Regex("^(https|httpproxy)://[^/\\s]+", RegexOption.IGNORE_CASE).containsMatchIn(it) }.joinToString(" ")
                         Library.updateSettings { it.copy(twitchProxyUrl = clean) }
                     }) { Text("Speichern") }
                 },
