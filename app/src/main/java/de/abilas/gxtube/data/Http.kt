@@ -13,9 +13,6 @@ object Http {
     const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
 
-    /** Gesetzt, wenn eine Extractor-Anfrage mit dem angemeldeten Konto laufen soll (gilt nur für diesen Thread). */
-    val withAccount = ThreadLocal<Boolean>()
-
     /**
      * Gesetzt, während eine sortierte Kanal-Liste geladen wird: YouTube antwortet auf einen Sortier-Chip mit
      * "reloadContinuationItemsCommand" (Chip-Leiste + Videos), NewPipe liest nur "appendContinuationItemsAction".
@@ -44,11 +41,7 @@ class NewPipeDownloader : Downloader() {
             builder.removeHeader(name)
             values.forEach { builder.addHeader(name, it) }
         }
-        if (Http.withAccount.get() == true && request.url().contains("youtube.com/youtubei/")) {
-            Account.authHeaders()?.forEach { (name, value) -> builder.header(name, value) }
-        }
-
-        Http.client.newCall(builder.build()).execute().use { response ->
+        val response = Http.client.newCall(builder.build()).execute().use { response ->
             if (response.code == 429) {
                 throw ReCaptchaException("reCaptcha Challenge requested", request.url())
             }
@@ -56,7 +49,7 @@ class NewPipeDownloader : Downloader() {
             if (Http.reloadAsAppend.get() == true && request.url().contains("youtubei/v1/browse")) {
                 text = ChannelParse.sortedAsAppend(text)
             }
-            return Response(
+            Response(
                 response.code,
                 response.message,
                 response.headers.toMultimap(),
@@ -64,6 +57,16 @@ class NewPipeDownloader : Downloader() {
                 response.request.url.toString(),
             )
         }
+        // Bot-Sperre beim visionOS-Client: über einen anderen YouTube-Client fragen (siehe PlayerFallback)
+        val sent = request.dataToSend()
+        if (sent != null && response.responseCode() == 200 && PlayerFallback.isVisionOsPlayerRequest(request.url(), sent) &&
+            PlayerFallback.isLoginRequired(response.responseBody())
+        ) {
+            PlayerFallback.replacement(sent)?.let { text ->
+                return Response(200, "OK", response.responseHeaders(), text, response.latestUrl())
+            }
+        }
+        return response
     }
 
     companion object {

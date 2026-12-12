@@ -117,23 +117,16 @@ object YouTubeRepo {
 
     // ---------------------------------------------------------------- Video
 
+    /**
+     * Stream-Infos eines Videos. Sperrt YouTube den Client von NewPipe mit „Bist du ein Bot?“, weicht schon der
+     * Downloader auf einen anderen YouTube-Client aus (siehe [PlayerFallback]).
+     */
     suspend fun stream(url: String): StreamInfo = io {
         try {
-            try {
-                StreamInfo.getInfo(service, url)
-            } catch (e: StreamInfo.StreamExtractException) {
-                // YouTube hat gar keinen Stream geschickt – kommt vor und klappt beim zweiten Mal meist
-                StreamInfo.getInfo(service, url)
-            }
-        } catch (e: SignInConfirmNotBotException) {
-            // YouTube hält das Netz gerade für einen Bot – mit Konto klappt es meist trotzdem
-            if (!Account.loggedIn) throw e
-            Http.withAccount.set(true)
-            try {
-                StreamInfo.getInfo(service, url)
-            } finally {
-                Http.withAccount.remove()
-            }
+            StreamInfo.getInfo(service, url)
+        } catch (e: StreamInfo.StreamExtractException) {
+            // YouTube hat gar keinen Stream geschickt – kommt vor und klappt beim zweiten Mal meist
+            StreamInfo.getInfo(service, url)
         }
     }
 
@@ -508,15 +501,22 @@ object YouTubeRepo {
 
     // ---------------------------------------------------------------- Fehlertexte
 
+    /** Meldung bei der Bot-Sperre, wenn auch der Ausweich-Client ([PlayerFallback]) nicht durchkam. */
+    private const val BOT_BLOCK_TEXT =
+        "YouTube blockiert gerade anonyme Zugriffe von deinem Netz. Später erneut versuchen oder WLAN/Mobilfunk wechseln."
+
     fun errorText(t: Throwable): String = when (t) {
         is ReCaptchaException -> "YouTube möchte eine Bestätigung (zu viele Anfragen). Bitte später erneut versuchen."
-        is SignInConfirmNotBotException -> "YouTube blockiert gerade anonyme Zugriffe von deinem Netz. Später erneut versuchen oder WLAN/Mobilfunk wechseln."
+        is SignInConfirmNotBotException -> BOT_BLOCK_TEXT
         is AgeRestrictedContentException -> "Altersbeschränktes Video – ohne Anmeldung nicht abspielbar."
         is GeographicRestrictionException -> "Dieses Video ist in deinem Land nicht verfügbar."
         is YoutubeMusicPremiumContentException -> "Nur mit YouTube Music Premium verfügbar."
         is PaidContentException -> "Dieses Video ist kostenpflichtig oder nur für Kanalmitglieder."
         is PrivateContentException -> "Dieses Video ist privat."
         is ContentNotAvailableException -> when {
+            // Dieselbe Bot-Sperre, nur mit übersetztem Grund ("… dass du kein Bot bist") – NewPipe erkennt nur Englisch
+            t.message.orEmpty().let { it.contains("LOGIN_REQUIRED") && it.contains("bot", ignoreCase = true) } ->
+                BOT_BLOCK_TEXT
             t.message.orEmpty().contains("playlist", ignoreCase = true) ->
                 "Playlist nicht verfügbar – sie ist privat, gelöscht oder nur mit Anmeldung sichtbar."
             else -> "Video nicht verfügbar." + (t.message?.let { "\n$it" } ?: "")

@@ -156,8 +156,11 @@ Protokoll: [PROTOCOL.md](https://github.com/abilas-sivarajah/adblock-tube-gx-des
 - YouTube ändert regelmäßig seine Schnittstellen. Wenn Videos plötzlich nicht mehr laden, hilft meist
   eine neuere Version von NewPipe Extractor (`gradle/libs.versions.toml` → `newpipeExtractor` auf den
   Stand von NewPipe setzen) – dann baut GitHub automatisch eine neue APK.
-- Wenn YouTube zu viele Anfragen aus deinem Netz sieht, kommt „YouTube blockiert gerade anonyme
-  Zugriffe“. Dann hilft warten oder zwischen WLAN und mobilen Daten wechseln.
+- Hält YouTube dein Netz für einen Bot („Sign in to confirm you're not a bot“ – oft bei Mobilfunk, VPN oder
+  vielen Geräten hinter einer IP), fragt GX Tube das Video automatisch noch einmal über einen zweiten
+  YouTube-Client an (`IOS_PRODUCER`, bis 1080p, dann ohne Untertitel). Sperrt YouTube auch den, kommt
+  „YouTube blockiert gerade anonyme Zugriffe“ – dann hilft warten oder zwischen WLAN und mobilen Daten
+  wechseln. Die Google-Anmeldung hilft dabei nicht: Videos laden immer ohne Konto.
 - Die Trends-Seite gibt es bei YouTube seit Juli 2025 nicht mehr; die Kategorien kommen aus den
   Bereichs-Charts (Musik, Gaming, Filme, Podcasts, Live).
 

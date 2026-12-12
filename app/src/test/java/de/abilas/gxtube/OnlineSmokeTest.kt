@@ -4,6 +4,7 @@ import de.abilas.gxtube.data.Http
 import de.abilas.gxtube.data.Kiosk
 import de.abilas.gxtube.data.ListEntry
 import de.abilas.gxtube.data.NewPipeDownloader
+import de.abilas.gxtube.data.PlayerFallback
 import de.abilas.gxtube.data.SearchFilter
 import de.abilas.gxtube.data.YouTubeRepo
 import kotlinx.coroutines.runBlocking
@@ -105,6 +106,31 @@ class OnlineSmokeTest {
         report("Kanal-Shorts") {
             val v = runBlocking { YouTubeRepo.channelShorts("https://www.youtube.com/channel/UCLA_DiR1FfKNvjuUpBHmylQ") }
             "${v.size} Shorts"
+        }
+    }
+
+    /** Ausweg bei der Bot-Sperre: tut so, als sperre YouTube den visionOS-Client, und lädt das Video über IOS_PRODUCER. */
+    @Test
+    fun botBlockFallback() = runBlocking {
+        val url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+        PlayerFallback.simulateBlock = true
+        try {
+            report("Video über Ausweich-Client (Bot-Sperre simuliert)") {
+                val info = runBlocking { YouTubeRepo.stream(url) }
+                val streams = info.videoOnlyStreams + info.audioStreams + info.videoStreams
+                val fallback = streams.count { PlayerFallback.userAgentFor(it.content) != null }
+                val s = info.videoOnlyStreams.firstOrNull() ?: info.audioStreams.firstOrNull()
+                val status = s?.let { st ->
+                    val req = okhttp3.Request.Builder()
+                        .url(st.content + "&range=0-99999")
+                        .header("User-Agent", PlayerFallback.userAgentFor(st.content) ?: Http.USER_AGENT)
+                        .build()
+                    Http.client.newCall(req).execute().use { r -> "HTTP ${r.code}, ${r.body.bytes().size} Bytes" }
+                }
+                "\"${info.name}\": ${streams.size} Streams, davon $fallback vom Ausweich-Client, HLS: ${!info.hlsUrl.isNullOrEmpty()}, Stream-Abruf: $status"
+            }
+        } finally {
+            PlayerFallback.simulateBlock = false
         }
     }
 

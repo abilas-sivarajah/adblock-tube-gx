@@ -46,6 +46,7 @@ import com.google.common.collect.Sets;
 import com.google.common.net.HttpHeaders;
 
 import de.abilas.gxtube.data.Http;
+import de.abilas.gxtube.data.PlayerFallback;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -670,9 +671,13 @@ public final class YoutubeHttpDataSource extends BaseDataSource implements HttpD
 
         httpURLConnection.setRequestProperty(HttpHeaders.TE, "trailers");
 
+        // Streams eines Ausweich-Clients bei der Bot-Sperre (siehe PlayerFallback): dessen User-Agent
+        final String fallbackUserAgent = PlayerFallback.INSTANCE.userAgentFor(requestUrl);
         if (isVisionOsStreamingUrl(requestUrl)) {
             httpURLConnection.setRequestProperty(HttpHeaders.USER_AGENT,
                     getVisionOsUserAgent(null));
+        } else if (fallbackUserAgent != null) {
+            httpURLConnection.setRequestProperty(HttpHeaders.USER_AGENT, fallbackUserAgent);
         } else {
             // non-mobile user agent
             httpURLConnection.setRequestProperty(HttpHeaders.USER_AGENT, Http.USER_AGENT);
