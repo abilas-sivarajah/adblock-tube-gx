@@ -9,8 +9,10 @@ import de.abilas.gxtube.cast.Cast
 import de.abilas.gxtube.data.Account
 import de.abilas.gxtube.data.Library
 import de.abilas.gxtube.data.NewPipeDownloader
+import de.abilas.gxtube.data.PlayerFallback
 import de.abilas.gxtube.data.SubscriptionFeed
 import de.abilas.gxtube.player.PlayerController
+import de.abilas.gxtube.player.WebViewChallengeSolver
 import de.abilas.gxtube.twitch.TwitchAccount
 import de.abilas.gxtube.twitch.TwitchEvents
 import de.abilas.gxtube.twitch.TwitchPlayer
@@ -29,6 +31,8 @@ class GxTubeApp : Application(), SingletonImageLoader.Factory {
         TwitchPlayer.init(this)
         SubscriptionFeed.init(this)
         applyRegion()
+        // Entschlüsselung der Stream-Adressen für den Weg mit Konto bei der Bot-Sperre (startet erst bei Bedarf)
+        PlayerFallback.solver = WebViewChallengeSolver(this)
         PlayerController.init(this)
         TwitchEvents.init()
         Cast.init(this)

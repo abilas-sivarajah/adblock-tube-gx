@@ -14,6 +14,11 @@
 -dontwarn javax.script.**
 -dontwarn java.beans.**
 -dontwarn jdk.dynalink.**
+# Bot-Sperre mit Konto (PlayerFallback.keepForNewPipe): schon gelöste n-Parameter landen per Reflexion in NewPipes
+# Zwischenspeicher, sonst verwirft NewPipe die Streams
+-keepclassmembers class org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager {
+    private static final java.util.Map CACHED_THROTTLING_PARAMETERS;
+}
 # Protobuf (Lite): Die Laufzeit findet die Felder der Nachrichten über ihren Namen (browseId_ usw.) – ohne diese
 # Regel entfernt R8 sie, und es kommt "No field browseId_ in class …". Betroffen: jede Playlist (Fortsetzungs-Token)
 # und die Tonspur-Art aus "xtags" (bei Videos mit mehreren Tonspuren fiel dann die ganze Tonliste aus →

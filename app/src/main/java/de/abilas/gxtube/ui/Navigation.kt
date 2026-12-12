@@ -85,7 +85,10 @@ class AppNav(private val nav: NavHostController) {
     fun openLibrary(kind: String) = nav.navigate("library/$kind")
     fun openSettings() = nav.navigate(Routes.SETTINGS)
     fun openManageSubscriptions() = nav.navigate(Routes.MANAGE_SUBS)
-    fun openLogin() = nav.navigate(Routes.LOGIN)
+    fun openLogin() {
+        PlayerController.expanded.value = false
+        nav.navigate(Routes.LOGIN)
+    }
 
     fun openTab(route: String) {
         nav.navigate(route) {
