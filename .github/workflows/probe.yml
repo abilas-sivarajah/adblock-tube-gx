@@ -14,3 +14,5 @@ jobs:
       - uses: actions/checkout@v4
       - name: Welche YouTube-Clients kommen durch die Bot-Sperre?
         run: python3 tools/probe_clients.py
+        env:
+          PROBE_MODE: reihenfolge

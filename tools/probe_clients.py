@@ -64,6 +64,16 @@ def probe(name, cfg, host, vid):
     return (f"{ps.get('status')} {(ps.get('reason') or '')[:60]!r} visitor={'j' if vd else 'n'} fmts={len(fmts)} "
             f"direkt={len(direct)} cipher={ciph} hls={'j' if sd.get('hlsManifestUrl') else 'n'} {fetch}")
 
+import time
+mode = os.environ.get("PROBE_MODE", "alle")
+if mode == "reihenfolge":
+    # Hängt die Sperre am Video oder an der Zahl der Anfragen? Erst das gesperrte Video, mit Pausen, dann andere
+    seq = ["jNQXAC9IVRw", "dQw4w9WgXcQ", "9bZkp7q19f0", "WCZVH0EN50M", "aqz-KE-bpKQ", "kJQP7kiw5Fk", "jNQXAC9IVRw", "dQw4w9WgXcQ"]
+    for i, vid in enumerate(seq):
+        for name in ("visionos", "tv_samsung"):
+            print(f"{time.strftime('%H:%M:%S')} {vid} {name:12} {probe(name, CLIENTS[name], 'youtubei.googleapis.com', vid)}", flush=True)
+        time.sleep(20)
+    sys.exit()
 only = sys.argv[1:]
 for vid in VIDEOS:
     print(f"=== {vid}")
