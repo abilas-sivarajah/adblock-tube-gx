@@ -1,0 +1,16 @@
+name: YouTube-Client-Probe (Diagnose)
+
+on:
+  push:
+    branches: ['claude/**']
+    paths: ['tools/probe_*', '.github/workflows/probe.yml']
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Welche YouTube-Clients kommen durch die Bot-Sperre?
+        run: python3 tools/probe_clients.py
