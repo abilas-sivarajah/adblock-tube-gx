@@ -501,13 +501,24 @@ object YouTubeRepo {
 
     // ---------------------------------------------------------------- Fehlertexte
 
-    /** Meldung bei der Bot-Sperre, wenn auch der Ausweich-Client ([PlayerFallback]) nicht durchkam. */
-    private const val BOT_BLOCK_TEXT =
-        "YouTube blockiert gerade anonyme Zugriffe von deinem Netz. Später erneut versuchen oder WLAN/Mobilfunk wechseln."
+    /**
+     * Meldung bei der Bot-Sperre, wenn auch der Ausweich-Client ([PlayerFallback]) nicht durchkam und kein Konto
+     * angemeldet ist. Der Player zeigt dazu „Mit Google anmelden“ – mit Konto fragt GX Tube dann als TV-App.
+     */
+    const val BOT_BLOCK_TEXT =
+        "YouTube blockiert gerade anonyme Zugriffe von deinem Netz. Mit Google anmelden hilft meist – " +
+            "sonst später erneut versuchen oder WLAN/Mobilfunk wechseln."
+
+    /** Dasselbe, wenn auch der Weg über das angemeldete Konto nicht geklappt hat. */
+    const val BOT_BLOCK_SIGNED_IN_TEXT =
+        "YouTube blockiert gerade Zugriffe von deinem Netz, und auch der Weg über dein Konto hat nicht geklappt. " +
+            "Später erneut versuchen oder WLAN/Mobilfunk wechseln."
+
+    private fun botBlockText() = if (Account.loggedIn) BOT_BLOCK_SIGNED_IN_TEXT else BOT_BLOCK_TEXT
 
     fun errorText(t: Throwable): String = when (t) {
         is ReCaptchaException -> "YouTube möchte eine Bestätigung (zu viele Anfragen). Bitte später erneut versuchen."
-        is SignInConfirmNotBotException -> BOT_BLOCK_TEXT
+        is SignInConfirmNotBotException -> botBlockText()
         is AgeRestrictedContentException -> "Altersbeschränktes Video – ohne Anmeldung nicht abspielbar."
         is GeographicRestrictionException -> "Dieses Video ist in deinem Land nicht verfügbar."
         is YoutubeMusicPremiumContentException -> "Nur mit YouTube Music Premium verfügbar."
@@ -516,7 +527,7 @@ object YouTubeRepo {
         is ContentNotAvailableException -> when {
             // Dieselbe Bot-Sperre, nur mit übersetztem Grund ("… dass du kein Bot bist") – NewPipe erkennt nur Englisch
             t.message.orEmpty().let { it.contains("LOGIN_REQUIRED") && it.contains("bot", ignoreCase = true) } ->
-                BOT_BLOCK_TEXT
+                botBlockText()
             t.message.orEmpty().contains("playlist", ignoreCase = true) ->
                 "Playlist nicht verfügbar – sie ist privat, gelöscht oder nur mit Anmeldung sichtbar."
             else -> "Video nicht verfügbar." + (t.message?.let { "\n$it" } ?: "")

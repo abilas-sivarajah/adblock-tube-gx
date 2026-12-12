@@ -103,9 +103,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
 import de.abilas.gxtube.cast.Cast
 import de.abilas.gxtube.data.SponsorBlock
+import de.abilas.gxtube.data.YouTubeRepo
 import de.abilas.gxtube.player.NowPlaying
 import de.abilas.gxtube.player.PlayerController
 import de.abilas.gxtube.player.StreamResolver
+import de.abilas.gxtube.ui.LocalNav
 import de.abilas.gxtube.ui.cast.CastButton
 import de.abilas.gxtube.ui.theme.Yt
 import de.abilas.gxtube.util.Fmt
@@ -583,16 +585,34 @@ fun PlayerControls(
             ) {
                 Text(message, color = Color.White, fontSize = 14.sp)
                 Spacer(Modifier.height(12.dp))
-                Text(
-                    "Erneut versuchen",
-                    color = Color.Black,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(Color.White)
-                        .clickable { PlayerController.retry() }
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                )
+                Row {
+                    Text(
+                        "Erneut versuchen",
+                        color = Color.Black,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color.White)
+                            .clickable { PlayerController.retry() }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                    // Bot-Sperre ohne Konto: Mit Anmeldung lädt das Video als TV-App über das Konto (PlayerFallback),
+                    // nach der Anmeldung lädt der Player es von selbst neu
+                    if (message == YouTubeRepo.BOT_BLOCK_TEXT && !remote) {
+                        val nav = LocalNav.current
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "Mit Google anmelden",
+                            color = Color.White,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(Color.White.copy(alpha = 0.2f))
+                                .clickable { nav.openLogin() }
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                        )
+                    }
+                }
             }
         }
 

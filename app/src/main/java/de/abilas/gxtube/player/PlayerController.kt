@@ -35,6 +35,7 @@ import de.abilas.gxtube.cast.Cast
 import de.abilas.gxtube.cast.CastConnection
 import de.abilas.gxtube.cast.RemoteQueue
 import de.abilas.gxtube.cast.RemoteState
+import de.abilas.gxtube.data.Account
 import de.abilas.gxtube.data.Chapter
 import de.abilas.gxtube.data.Library
 import de.abilas.gxtube.data.SponsorBlock
@@ -63,6 +64,9 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -213,6 +217,13 @@ object PlayerController {
     fun init(application: Application) {
         app = application
         observeCast()
+        // Bot-Sperre: Nach der Anmeldung („Mit Google anmelden“ in der Meldung) das Video gleich neu laden – jetzt mit
+        // dem Konto als letztem Ausweg (PlayerFallback)
+        scope.launch {
+            Account.state.map { it != null }.distinctUntilChanged().drop(1).collect { loggedIn ->
+                if (loggedIn && _now.value?.error == YouTubeRepo.BOT_BLOCK_TEXT) retry()
+            }
+        }
         // Twitch-Werbung, die nicht durch Schwarzbild ersetzt werden kann, läuft stumm darunter
         scope.launch {
             TwitchPlayer.ads.collect { a ->

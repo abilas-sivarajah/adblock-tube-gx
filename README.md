@@ -158,9 +158,14 @@ Protokoll: [PROTOCOL.md](https://github.com/abilas-sivarajah/adblock-tube-gx-des
   Stand von NewPipe setzen) – dann baut GitHub automatisch eine neue APK.
 - Hält YouTube dein Netz für einen Bot („Sign in to confirm you're not a bot“ – oft bei Mobilfunk, VPN oder
   vielen Geräten hinter einer IP), fragt GX Tube das Video automatisch noch einmal über einen zweiten
-  YouTube-Client an (`IOS_PRODUCER`, bis 1080p, dann ohne Untertitel). Sperrt YouTube auch den, kommt
-  „YouTube blockiert gerade anonyme Zugriffe“ – dann hilft warten oder zwischen WLAN und mobilen Daten
-  wechseln. Die Google-Anmeldung hilft dabei nicht: Videos laden immer ohne Konto.
+  YouTube-Client an (`IOS_PRODUCER`, bis 1080p, dann ohne Untertitel). Meist sperrt YouTube dann aber das
+  ganze Netz für alles ohne Anmeldung. Bist du mit Google angemeldet, fragt GX Tube zuletzt als
+  YouTube-TV-App mit deinem Konto (wie yt-dlp mit Cookies) – nur in diesem Fall, sonst laden Videos weiter
+  ohne Konto. Die Stream-Adressen der TV-App sind verschlüsselt; die löst der Löser von yt-dlp
+  ([yt-dlp-ejs](https://github.com/yt-dlp/ejs)) in einer unsichtbaren WebView ohne Netz. Beim ersten Video
+  dauert das ein paar Sekunden länger. Ohne Anmeldung zeigt die Meldung „YouTube blockiert gerade anonyme
+  Zugriffe“ einen Knopf „Mit Google anmelden“; danach lädt das Video von selbst neu. Sonst hilft warten oder
+  zwischen WLAN und mobilen Daten wechseln.
 - Die Trends-Seite gibt es bei YouTube seit Juli 2025 nicht mehr; die Kategorien kommen aus den
   Bereichs-Charts (Musik, Gaming, Filme, Podcasts, Live).
 
@@ -210,6 +215,7 @@ app/src/main/java/de/abilas/gxtube/
 │   ├── Library.kt                   # Abos, Verlauf, Später ansehen, Likes, Einstellungen (lokal)
 │   ├── YtJson.kt / CommentSort.kt   # YouTube-Antworten lesen: Kanal-Kopf und -Sortierung, Kommentar-Sortierung
 │   ├── Account.kt / Sync.kt         # freiwillige Google-Anmeldung, Abgleich mit dem Konto
+│   ├── PlayerFallback.kt            # Bot-Sperre: zweiter Client, zuletzt TV-App mit Konto (PlayerScript.kt: Player-Skript)
 │   ├── SponsorBlock.kt              # Überspringen, Stummschalten, Highlight, Kapitel
 │   ├── Community.kt                 # DeArrow, Return YouTube Dislike (freiwillig)
 │   ├── Http.kt / Models.kt
@@ -237,4 +243,6 @@ app/src/main/java/de/abilas/gxtube/
 ## 📄 Lizenz
 
 GPL-3.0 (wie NewPipe und NewPipe Extractor, von denen Teile übernommen sind).
+`app/src/main/assets/ejs/` enthält yt-dlp-ejs 0.9.0 (Unlicense) mit astring (MIT) und meriyah (ISC); die
+Lizenztexte stehen im Kopf von `lib.min.js` und in `LICENSE` daneben.
 GX Tube ist ein privates Projekt und steht in keiner Verbindung zu YouTube, Google oder Twitch.

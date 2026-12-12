@@ -43,7 +43,8 @@ class AccountException(message: String) : IOException(message)
 /**
  * Freiwillige Anmeldung mit dem Google-Konto. Damit kommen Startseite, Abos, Verlauf,
  * "Später ansehen" und "Mag ich" direkt von YouTube, und Abonnieren/Liken landet im Konto.
- * Die Videos selbst werden weiter ohne Konto und ohne Werbung geladen.
+ * Die Videos selbst werden weiter ohne Konto und ohne Werbung geladen – nur wenn YouTube das Netz für einen Bot hält
+ * und ohne Anmeldung gar nichts mehr herausgibt, fragt [PlayerFallback] zuletzt mit dem Konto.
  */
 object Account {
     private const val TAG = "Account"
@@ -95,6 +96,18 @@ object Account {
         val ts = System.currentTimeMillis() / 1000
         val hash = "${ts}_${sha1("$ts $sid $ORIGIN")}"
         return "SAPISIDHASH $hash SAPISID1PHASH $hash SAPISID3PHASH $hash"
+    }
+
+    /** Header für eine Anfrage an www.youtube.com mit dem Konto (Cookies, SAPISIDHASH) – oder null ohne Anmeldung. */
+    fun authHeaders(): Map<String, List<String>>? {
+        val account = _state.value ?: return null
+        return mapOf(
+            "Cookie" to account.cookies,
+            "Authorization" to authorization(account.cookies),
+            "Origin" to ORIGIN,
+            "X-Origin" to ORIGIN,
+            "X-Goog-AuthUser" to "0",
+        ).mapValues { listOf(it.value) }
     }
 
     private fun context(): String {
