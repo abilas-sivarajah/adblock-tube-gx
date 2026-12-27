@@ -1,5 +1,7 @@
 package de.abilas.gxtube.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -24,7 +26,9 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import de.abilas.gxtube.player.PlayerController
 import de.abilas.gxtube.twitch.TwitchAccount
+import de.abilas.gxtube.twitch.TwitchAdLog
 import de.abilas.gxtube.ui.LocalNav
 import de.abilas.gxtube.ui.twitch.twitchAdNote
 import androidx.compose.runtime.getValue
@@ -36,6 +40,7 @@ import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,6 +70,7 @@ private val captionLanguages = linkedMapOf("de" to "Deutsch", "en" to "Englisch"
 
 @Composable
 fun SettingsScreen() {
+    val context = LocalContext.current
     val lib by Library.data.collectAsStateWithLifecycle()
     val s = lib.settings
     var dialog by remember { mutableStateOf<String?>(null) }
@@ -188,6 +194,13 @@ fun SettingsScreen() {
                     s.twitchAdSpoofing,
                 ) { Library.updateSettings { st -> st.copy(twitchAdSpoofing = it) } }
             }
+            item {
+                SwitchRow(
+                    "Aufzeichnung statt schwarzem Bild",
+                    "Zeigt Twitch überall Werbung, läuft der Stream so lange ein paar Sekunden zeitversetzt aus seiner laufenden Aufzeichnung weiter – wenn der Kanal eine hat",
+                    s.twitchArchive,
+                ) { Library.updateSettings { st -> st.copy(twitchArchive = it) } }
+            }
             item { ChoiceRow("Werbefreier Proxy", proxyModes[s.twitchProxyMode] ?: s.twitchProxyMode) { dialog = "twitch-proxy" } }
             if (s.twitchProxyMode != "off") {
                 item { ChoiceRow("Proxy-Adressen", s.twitchProxyUrl.ifBlank { "luminous.dev" }) { dialog = "twitch-proxy-url" } }
@@ -206,6 +219,15 @@ fun SettingsScreen() {
                     "Enhanced Broadcasting: Streams, die es anbieten, in besserer Qualität – wenn das Handy HEVC oder AV1 kann (sonst bleibt es bei H.264). Werbung wird dann verdeckt statt durch ein schwarzes Bild ersetzt. Gilt ab dem nächsten Stream",
                     s.twitchEnhanced,
                 ) { Library.updateSettings { st -> st.copy(twitchEnhanced = it) } }
+            }
+            item {
+                var copied by remember { mutableStateOf<String?>(null) }
+                ChoiceRow("Protokoll des Werbeblockers kopieren", copied ?: "Falls doch einmal Werbung durchkommt: Hier steht, was der Blocker gemacht hat (ohne Konto- und Proxy-Zugangsdaten)") {
+                    val now = PlayerController.now.value?.video?.takeIf { it.isTwitch }
+                    val text = TwitchAdLog.text(s, now?.let { it.twitchLogin ?: it.id }, TwitchAccount.loggedIn)
+                    context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("GX Tube Protokoll", text))
+                    copied = if (TwitchAdLog.size > 0) "Kopiert (${TwitchAdLog.size} Einträge)" else "Kopiert – noch keine Werbepause seit dem Start"
+                }
             }
             item { ChoiceRow("Beliebte Streams", twitchLanguages[s.twitchLanguage] ?: s.twitchLanguage) { dialog = "twitch-language" } }
             item {

@@ -1,11 +1,16 @@
 package de.abilas.gxtube.twitch
 
 import android.content.Context
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistTracker
+import androidx.media3.exoplayer.hls.playlist.HlsPlaylistTracker
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import de.abilas.gxtube.data.Http
@@ -28,7 +33,42 @@ data class TwitchAdState(
     val endsAt: Long = 0,
     /** Werbung der eigenen Sitzung, die als gesehen gemeldet wurde (Ad-Spoofing; ohne die der Ersatz-Sitzungen) */
     val spoofed: Int = 0,
-)
+    /** Der Stream läuft zeitversetzt aus seiner laufenden Aufzeichnung (statt schwarz) */
+    val archive: Boolean = false,
+    /** Noch schwarz, aber gleich geht es aus der Aufzeichnung weiter */
+    val archiveSoon: Boolean = false,
+    /** Wo Werbung bzw. Schwarz auf der Uhr des Players liegt – auch noch, wenn die Playlist schon wieder sauber ist */
+    val covers: List<Cover> = emptyList(),
+) {
+    data class Cover(val from: Long, val until: Long, val hold: Boolean)
+
+    /** Neue oder länger gewordene Strecke; ältere bleiben, bis der Player sicher daran vorbei ist. */
+    fun withCover(from: Long, until: Long, hold: Boolean): List<Cover> {
+        if (from == 0L || until <= from) return covers
+        val rest = covers.filter { it.from != from && it.until > from - 60_000 }
+        return (rest + Cover(from, until, hold)).takeLast(6)
+    }
+
+    /**
+     * Was beim Player gerade zu sehen ist: Werbung bzw. Schwarz (die Strecke) oder null. Die Playlist ist dem Bild ein paar
+     * Sekunden voraus – nach ihr allein läge die Einblendung am Anfang über dem Live-Bild, und am Ende käme der Rest der
+     * Werbung mit Ton. [clock]: Uhrzeit des Streams, die der Player zeigt (null: unbekannt, dann zählt die Playlist).
+     */
+    fun coverAt(clock: Long?): Cover? {
+        val now = if (masked) Cover(0, 0, hold) else null
+        if (clock == null || covers.isEmpty()) return now
+        covers.lastOrNull { clock >= it.from - COVER_MARGIN && clock < it.until + COVER_MARGIN }?.let { return it }
+        // hinter allem Bekannten und die Playlist hat noch Werbung: lieber verdecken
+        return if (clock >= covers.last().until) now else null
+    }
+
+    /** Steht noch etwas bevor, das verdeckt werden muss? */
+    fun pending(clock: Long?): Boolean = masked || (clock != null && covers.any { clock < it.until + COVER_MARGIN })
+
+    private companion object {
+        const val COVER_MARGIN = 300L
+    }
+}
 
 /** Twitch-Wiedergabe für ExoPlayer: HLS über den Werbeblocker. */
 @UnstableApi
@@ -45,18 +85,23 @@ object TwitchPlayer {
             holdTs = { app.assets.open("twitch_hold.ts").use { it.readBytes() } },
             spoofingEnabled = { Library.settings.twitchAdSpoofing },
             proxySettings = { Library.settings.let { TwitchAdBlock.Proxy(it.twitchProxyMode, it.twitchProxyUrl) } },
+            archiveEnabled = { Library.settings.twitchArchive },
         ) { e ->
+            TwitchAdLog.add(e)
             _ads.update { s ->
                 when (e) {
                     TwitchAdBlock.Event.AdStart -> s.copy(blocked = s.blocked + 1)
-                    TwitchAdBlock.Event.AdEnd -> s.copy(masked = false, hold = false, bridge = false, endsAt = 0)
-                    is TwitchAdBlock.Event.Masked -> s.copy(masked = true, hold = e.hold, endsAt = e.endsAt)
-                    TwitchAdBlock.Event.Unmasked -> s.copy(masked = false, hold = false, endsAt = 0)
+                    TwitchAdBlock.Event.AdEnd -> s.copy(masked = false, hold = false, bridge = false, endsAt = 0, archive = false, archiveSoon = false)
+                    is TwitchAdBlock.Event.Masked -> s.copy(
+                        masked = true, hold = e.hold, endsAt = e.endsAt, archiveSoon = e.archive, covers = s.withCover(e.from, e.until, e.hold),
+                    )
+                    TwitchAdBlock.Event.Unmasked -> s.copy(masked = false, hold = false, endsAt = 0, archiveSoon = false)
+                    is TwitchAdBlock.Event.Archive -> s.copy(archive = e.on, endsAt = if (e.on) e.endsAt else s.endsAt)
                     is TwitchAdBlock.Event.Bridge -> s.copy(bridge = e.on)
                     is TwitchAdBlock.Event.BackupUsed -> s
                     // nur die Werbung der eigenen Sitzung zählen – nicht die Start-Werbung der Ersatz-Sitzungen
                     is TwitchAdBlock.Event.AdSpoofed -> if (e.backup) s else s.copy(spoofed = s.spoofed + 1)
-                    is TwitchAdBlock.Event.Summary -> s
+                    is TwitchAdBlock.Event.Summary, is TwitchAdBlock.Event.Result, is TwitchAdBlock.Event.Note -> s
                 }
             }
         }
@@ -80,11 +125,33 @@ object TwitchPlayer {
         .setMaxPlaybackSpeed(1.04f)
         .build()
 
+    /**
+     * Die Live-Playlists nennen 2 s Zielzeit, damit ExoPlayer sie oft genug lädt ([TwitchAdBlock]). Als hängend gälten sie
+     * dann schon nach 7 s ohne neues Stück – die Aufzeichnung hat 10-s-Stücke, und bei Twitch stockt es öfter kurz.
+     */
+    private const val STUCK_AFTER_TARGETS = 12.0
+
+    private val TRACKER = HlsPlaylistTracker.Factory { dataSource, policy, parser, cmcd ->
+        DefaultHlsPlaylistTracker(dataSource, policy, parser, cmcd, STUCK_AFTER_TARGETS)
+    }
+
+    private val window = Timeline.Window()
+
+    /** Uhrzeit des Streams, die der Player gerade zeigt (EXT-X-PROGRAM-DATE-TIME), oder null. Nur im Haupt-Thread. */
+    fun clock(player: Player): Long? {
+        val t = player.currentTimeline
+        if (t.isEmpty) return null
+        t.getWindow(player.currentMediaItemIndex, window)
+        val start = window.windowStartTimeMs
+        return if (start == C.TIME_UNSET || start <= 0) null else start + player.currentPosition
+    }
+
     fun source(url: String, item: MediaItem): MediaSource {
         val upstream = DefaultHttpDataSource.Factory()
             .setUserAgent(Http.USER_AGENT)
             .setAllowCrossProtocolRedirects(true)
         return HlsMediaSource.Factory(TwitchDataSource.Factory(upstream, adBlock))
+            .setPlaylistTrackerFactory(TRACKER)
             .createMediaSource(item.buildUpon().setUri(url).setMimeType(MimeTypes.APPLICATION_M3U8).setLiveConfiguration(LIVE).build())
     }
 

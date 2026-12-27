@@ -23,6 +23,23 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class TwitchAdSkipTest {
 
+    /**
+     * Laufende Aufzeichnung: [lag] ms hinter dem Live-Ende · [fmp4], [pdt]: Format, mit Zeitstempeln (Vorgabe wie bei
+     * Twitch: Format des Streams, Zeitstempel nur bei MPEG-TS) · [none]: Kanal zeichnet nicht auf · [ended]: beendet ·
+     * [hidden]: Twitch verlinkt sie nicht, sie liegt nur auf dem CDN ([cdnOffset]: s Versatz ihres Startzeitpunkts,
+     * [cdnMissing]: Qualitäten, die ihr fehlen)
+     */
+    private class FakeArchive(
+        val lag: Long = 3000,
+        val fmp4: Boolean? = null,
+        val pdt: Boolean? = null,
+        val none: Boolean = false,
+        val ended: Boolean = false,
+        val hidden: Boolean = false,
+        val cdnOffset: Int = 0,
+        val cdnMissing: List<String> = emptyList(),
+    )
+
     /** Nachgebautes Twitch: jede Sitzung (playerType) hat ihre eigene Playlist, mit oder ohne Werbung. */
     private class FakeTwitch {
         /** Live-Kante in Stücken (2 s) – für alle Sitzungen gleich */
@@ -82,10 +99,39 @@ class TwitchAdSkipTest {
         val proxyCallTimes = ArrayList<Long>()
         var usherCalls = 0
 
+        /** Laufende Aufzeichnung des Kanals (10-s-Stücke ab [T0]) – null: Er zeichnet nicht auf */
+        var archive: FakeArchive? = null
+        var archiveCalls = 0
+        var archiveHeaders: Map<String, String> = emptyMap()
+        val vodTokenCalls = ArrayList<Pair<String, Map<String, String>>>()
+        var vodUsherCalls = 0
+        val cdnFetches: MutableList<String> = java.util.Collections.synchronizedList(ArrayList())
+        /** Zweite Qualität (480p) in der Master-Playlist */
+        var twoQualities = false
+
+        fun archivePlaylist(): String {
+            val a = archive!!
+            val mp4 = a.fmp4 ?: fmp4
+            val count = kotlin.math.max(0, ((head * 2000L - a.lag) / 10_000).toInt())
+            val b = StringBuilder(
+                "#EXTM3U\n#EXT-X-VERSION:${if (mp4) 6 else 3}\n#EXT-X-TARGETDURATION:10\n#ID3-EQUIV-TDTG:${Instant.ofEpochMilli(T0 + count * 10_000L).toString().take(19)}\n" +
+                    "#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-TWITCH-ELAPSED-SECS:0.000\n#EXT-X-TWITCH-TOTAL-SECS:${count * 10}.000\n",
+            )
+            if (mp4) b.append("#EXT-X-MAP:URI=\"init-0.mp4\"\n")
+            for (k in 0 until count) {
+                if (a.pdt ?: !mp4) b.append("#EXT-X-PROGRAM-DATE-TIME:${Instant.ofEpochMilli(T0 + k * 10_000L)}\n")
+                b.append("#EXTINF:10.000,\n$k.${if (mp4) "mp4" else "ts"}\n")
+            }
+            if (a.ended) b.append("#EXT-X-ENDLIST\n")
+            return b.toString()
+        }
+
         fun playlist(session: String): String {
             val end = head - (lag[session] ?: 0)
             val offset = session.hashCode().mod(1000) * 10L // jede Sitzung nummeriert anders
             val b = StringBuilder("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:${end - 5 + offset}\n")
+            // wie bei Twitch: die Stelle des ersten Stücks in der Sendung (Sekunde 0 = T0)
+            if (archive != null) b.append("#EXT-X-TWITCH-ELAPSED-SECS:${(end - 5) * 2}.000\n")
             val ad = session in ads
             val tl = session in tailLive
             if (ad || tl || session in tagsOnly) {
@@ -112,7 +158,9 @@ class TwitchAdSkipTest {
 
         fun master(session: String) = "#EXTM3U\n" +
             "#EXT-X-STREAM-INF:BANDWIDTH=3422999,RESOLUTION=1280x720,CODECS=\"avc1.4D401F,mp4a.40.2\",VIDEO=\"720p60\",FRAME-RATE=60.000\n" +
-            "https://video-weaver.example.hls.ttvnw.net/v1/playlist/$session-720.m3u8\n"
+            "https://video-weaver.example.hls.ttvnw.net/v1/playlist/$session-720.m3u8\n" +
+            if (!twoQualities) "" else "#EXT-X-STREAM-INF:BANDWIDTH=1427999,RESOLUTION=852x480,CODECS=\"avc1.4D401F,mp4a.40.2\",VIDEO=\"480p30\",FRAME-RATE=30.000\n" +
+                "https://video-weaver.example.hls.ttvnw.net/v1/playlist/$session-480.m3u8\n"
 
         val client: OkHttpClient = OkHttpClient.Builder().addInterceptor(Interceptor { chain ->
             val req = chain.request()
@@ -161,6 +209,16 @@ class TwitchAdSkipTest {
                             tailLive += "native"
                         }
                         "[{\"data\":{\"recordAdEvent\":{\"__typename\":\"RecordAdEventPayload\"}}}]"
+                    } else if (sent.contains("archiveVideo")) {
+                        archiveCalls++
+                        archiveHeaders = headers
+                        val a = archive
+                        val video = if (a == null || a.none || a.hidden) "null" else "{\"id\":\"777\"}"
+                        val edges = if (a?.hidden != true) "" else "{\"node\":{\"seekPreviewsURL\":\"https://$CDN_HOST/0123456789abcdef0123_streamer_0_1792000000/storyboards/5-info.json\"}}"
+                        "{\"data\":{\"user\":{\"stream\":{\"id\":\"1\",\"createdAt\":\"${Instant.ofEpochMilli(T0)}\",\"archiveVideo\":$video},\"videos\":{\"edges\":[$edges]}}}}"
+                    } else if (sent.contains("\"isVod\":true")) {
+                        vodTokenCalls += Regex("\"vodID\":\"([^\"]*)\"").find(sent)!!.groupValues[1] to headers
+                        "{\"data\":{\"videoPlaybackAccessToken\":{\"value\":\"vod\",\"signature\":\"sig\"}}}"
                     } else {
                         val playerType = Regex("\"playerType\":\"([^\"]+)\"").find(sent)!!.groupValues[1]
                         val type = if (headers["Client-ID"] == TwitchAdBlock.TV_CLIENT) "tv" else playerType
@@ -173,6 +231,22 @@ class TwitchAdSkipTest {
                         synchronized(tokenRequests) { tokenRequests += "$type/$platform" }
                         "{\"data\":{\"streamPlaybackAccessToken\":{\"value\":\"$type\",\"signature\":\"sig\",\"authorization\":{\"isForbidden\":false}}}}"
                     }
+                }
+                url.startsWith("https://usher.ttvnw.net/vod/777.m3u8") -> {
+                    vodUsherCalls++
+                    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3100000,CODECS=\"avc1.4D4020,mp4a.40.2\",RESOLUTION=1280x720,VIDEO=\"720p60\",FRAME-RATE=60.000\n${ARCHIVE_BASE}720p60/index-dvr.m3u8\n" +
+                        "#EXT-X-STREAM-INF:BANDWIDTH=1200000,CODECS=\"avc1.4D401F,mp4a.40.2\",RESOLUTION=852x480,VIDEO=\"480p30\",FRAME-RATE=30.000\n${ARCHIVE_BASE}480p30/index-dvr.m3u8\n"
+                }
+                url.startsWith(ARCHIVE_BASE) -> archivePlaylist()
+                req.url.host.endsWith(".cloudfront.net") -> {
+                    // der VOD-CDN: nur unter dem richtigen Pfad, sonst 403 wie bei Twitch
+                    cdnFetches += url
+                    val a = archive
+                    val (dir, quality) = req.url.pathSegments
+                    if (a?.hidden != true || req.url.host != CDN_HOST || dir != cdnDir(a.cdnOffset) || quality in a.cdnMissing) {
+                        return@Interceptor answer(403, "<Error>AccessDenied</Error>")
+                    }
+                    archivePlaylist()
                 }
                 url.contains("usher.ttvnw.net/") -> {
                     synchronized(proxyCalls) { usherCalls++ }
@@ -201,7 +275,7 @@ class TwitchAdSkipTest {
      * zurückliegt.
      */
     private val classic = TwitchAdBlock.Config(
-        hqDwell = 8000, spoofSettle = 0, lagWait = 0, prewarm = false, earlySpoof = false, freshIdentity = false, keepalive = false, holdBackups = false,
+        archive = false, hqDwell = 8000, spoofSettle = 0, lagWait = 0, prewarm = false, earlySpoof = false, freshIdentity = false, keepalive = false, holdBackups = false,
         backupTypes = listOf("popout", "frontpage", "mobile_web", "site", "autoplay", "picture-by-picture"),
     )
 
@@ -211,8 +285,9 @@ class TwitchAdSkipTest {
         spoofing: () -> Boolean = { true },
         config: TwitchAdBlock.Config = classic,
         proxy: () -> TwitchAdBlock.Proxy = { TwitchAdBlock.Proxy() },
+        archive: () -> Boolean = { true },
     ): TwitchAdBlock {
-        val ab = TwitchAdBlock(tw.client, { ByteArray(188) }, spoofing, proxy, config) { e -> synchronized(events) { events += e.toString() } }
+        val ab = TwitchAdBlock(tw.client, { ByteArray(188) }, spoofing, proxy, config, archive) { e -> synchronized(events) { events += e.toString() } }
         ab.handle(usher)
         return ab
     }
@@ -1055,6 +1130,336 @@ class TwitchAdSkipTest {
         assertTrue(events.toString(), sum != null && (sum.contains("autoplay=") || sum.contains("picture-by-picture=")) && sum.contains("hold=0"))
     }
 
+    // ---- Aufzeichnung statt schwarz: die laufende Aufzeichnung des Streams (Archiv-VOD)
+
+    private fun archived(p: TwitchAdBlock.Media) = p.segs.filter { it.uri.startsWith(ARCHIVE_BASE) }
+
+    /** Anfragen im Test liegen Millisekunden auseinander statt Sekunden: jede Playlist frisch holen */
+    private val withArchive = classic.copy(archive = true, archiveRefresh = 0, archiveQuiet = 0)
+
+    private fun noAds(p: TwitchAdBlock.Media) = p.segs.none { it.ad && !it.uri.startsWith(TwitchAdBlock.HOLD_URL) }
+
+    @Test
+    fun archiveContinuesTheStreamInsteadOfBlackAndThenGoesBackLive() {
+        val tw = FakeTwitch().apply { archive = FakeArchive(); head = 53 } // der Player hat die Live-Stücke bis 106 s
+        val events = ArrayList<String>()
+        val ab = player(tw, events, config = withArchive)
+        val seen = HashMap<Long, Pair<Long, Double>>()
+        val before = refresh(ab)
+        assertSmoothTime(before, seen, "vorher")
+        tw.ads += everyone
+        tw.head++ // Live-Ende 108 s, die Aufzeichnung reicht bis 100 s: das Gesehene hat sie noch nicht eingeholt
+        var p = refresh(ab)
+        assertEquals("nicht schwarz: der Player spielt erst seinen Puffer", 0, hold(p))
+        assertEquals("die Playlist bleibt, wie sie war – keine Werbung", before.segs.last().uri, p.segs.last().uri)
+        assertSmoothTime(p, seen, "Puffer")
+        tw.head = 57 // Live-Ende 114 s: das Stück 100–110 s der Aufzeichnung ist da
+        p = refresh(ab)
+        val first = archived(p).first()
+        assertEquals("gleiche Qualität, ab dem Stück mit der ersten ungesehenen Sekunde", "${ARCHIVE_BASE}720p60/10.ts", first.uri)
+        assertTrue("Wechsel der Quelle als Bruch markiert", first.disc)
+        assertTrue(noAds(p))
+        assertSmoothTime(p, seen, "Wechsel zur Aufzeichnung")
+        assertTrue(events.toString(), events.any { it.startsWith("Archive(on=true") })
+        assertTrue(events.toString(), "BackupUsed(type=archive)" in events)
+        var seq = p.segs.last().seq
+        repeat(6) {
+            tw.head++
+            p = refresh(ab)
+            assertSmoothTime(p, seen, "Aufzeichnung")
+            assertTrue("Nummern steigen nur", p.segs.last().seq >= seq)
+            assertEquals("kein schwarzes Bild", 0, hold(p))
+            assertTrue(noAds(p))
+            seq = p.segs.last().seq
+        }
+        assertTrue("das nächste Stück der Aufzeichnung: ${p.segs.last().uri}", p.segs.last().uri.endsWith("/720p60/11.ts"))
+        assertFalse("nie schwarz oder verdeckt: $events", events.any { it.startsWith("Masked") })
+        assertEquals("nur einmal gesucht", 1, tw.archiveCalls)
+        tw.ads.clear()
+        var back: String? = null
+        repeat(3) {
+            tw.head++
+            p = refresh(ab)
+            assertSmoothTime(p, seen, "zurück")
+            back = back ?: p.segs.firstOrNull { it.seq > seq && it.uri.contains("/native/") }?.uri
+        }
+        // die Aufzeichnung kam bis 120 s; 100–106 s kamen doppelt: Die eigene Sitzung geht bei 126 s weiter, nicht bei 120 s
+        assertEquals("https://video-edge.example/native/63.ts", back)
+        assertTrue(refresh(ab).segs.last().uri.contains("/native/"))
+        assertTrue(events.toString(), events.any { it.startsWith("Archive(on=false") })
+        assertTrue(events.toString(), events.any { it.startsWith("Summary") && it.contains("archive=") && it.contains("hold=0") })
+    }
+
+    @Test
+    fun archiveAfterAPreRollAndBackToTheLiveEdge() {
+        val tw = FakeTwitch().apply { archive = FakeArchive(); head = 53; ads += everyone }
+        val events = ArrayList<String>()
+        val ab = player(tw, events, config = withArchive)
+        val seen = HashMap<Long, Pair<Long, Double>>()
+        var p = refresh(ab)
+        assertTrue("die Aufzeichnung wird erst gesucht: schwarz", hold(p) > 0)
+        assertSmoothTime(p, seen, "Start")
+        tw.head = 55
+        p = refresh(ab)
+        assertEquals("noch nichts gesehen: ab dem zweitneuesten Stück (Vorlauf)", "${ARCHIVE_BASE}720p60/8.ts", archived(p).firstOrNull()?.uri)
+        assertSmoothTime(p, seen, "Aufzeichnung")
+        repeat(3) {
+            tw.head += 2
+            p = refresh(ab)
+            assertSmoothTime(p, seen, "Aufzeichnung")
+        }
+        val seq = p.segs.last().seq
+        tw.ads.clear()
+        tw.head = 63
+        p = refresh(ab)
+        assertSmoothTime(p, seen, "zurück")
+        assertEquals("gleich ans Live-Ende", "https://video-edge.example/native/62.ts", p.segs.firstOrNull { it.seq > seq && it.uri.contains("/native/") }?.uri)
+    }
+
+    @Test
+    fun shortBlackUntilTheArchiveCaughtUp() {
+        val tw = FakeTwitch().apply { archive = FakeArchive(); head = 53 }
+        val events = ArrayList<String>()
+        val ab = player(tw, events, config = withArchive.copy(archiveKeep = 30))
+        val seen = HashMap<Long, Pair<Long, Double>>()
+        assertSmoothTime(refresh(ab), seen, "vorher")
+        tw.ads += everyone
+        tw.head++
+        assertEquals("erst der Puffer", 0, hold(refresh(ab)))
+        Thread.sleep(40)
+        var p = refresh(ab)
+        assertTrue("Puffer aufgebraucht: kurz schwarz", hold(p) > 0)
+        assertTrue("Hinweis: gleich geht es aus der Aufzeichnung weiter: $events", events.any { it.startsWith("Masked(hold=true") && it.contains("archive=true") })
+        assertSmoothTime(p, seen, "Ersatzbild")
+        tw.head = 57
+        p = refresh(ab)
+        assertEquals("${ARCHIVE_BASE}720p60/10.ts", archived(p).firstOrNull()?.uri)
+        assertSmoothTime(p, seen, "Wechsel zur Aufzeichnung")
+        val seq = p.segs.last().seq
+        tw.ads.clear()
+        tw.head++
+        p = refresh(ab)
+        assertSmoothTime(p, seen, "zurück")
+        assertEquals("gleich das neueste Live-Stück (114 s) statt 110 s", "https://video-edge.example/native/57.ts", p.segs.firstOrNull { it.seq > seq }?.uri)
+    }
+
+    @Test
+    fun archiveFarEnoughTakesOverAtOnce() {
+        val tw = FakeTwitch().apply { archive = FakeArchive(lag = 0); head = 54 }
+        val events = ArrayList<String>()
+        val ab = player(tw, events, config = withArchive)
+        val seen = HashMap<Long, Pair<Long, Double>>()
+        assertSmoothTime(refresh(ab), seen, "vorher")
+        tw.ads += everyone
+        tw.head = 55
+        val p = refresh(ab)
+        assertEquals(0, hold(p))
+        assertEquals("${ARCHIVE_BASE}720p60/10.ts", p.segs.last().uri)
+        assertSmoothTime(p, seen, "Wechsel")
+        assertFalse(events.toString(), events.any { it.startsWith("Masked") })
+    }
+
+    @Test
+    fun fmp4ArchiveWithoutTimestampsGetsItsTimeFromTheLivePlaylist() {
+        val tw = FakeTwitch().apply { archive = FakeArchive(); fmp4 = true; head = 53 }
+        val events = ArrayList<String>()
+        val ab = player(tw, events, config = withArchive)
+        val seen = HashMap<Long, Pair<Long, Double>>()
+        assertSmoothTime(refresh(ab), seen, "vorher")
+        tw.ads += everyone
+        tw.head = 57
+        val p = refresh(ab)
+        val first = archived(p).first()
+        assertEquals("das Stück mit der ersten ungesehenen Sekunde – richtig eingeordnet", "${ARCHIVE_BASE}720p60/10.mp4", first.uri)
+        assertTrue("mit dem Init-Stück der Aufzeichnung: ${first.map}", first.map.orEmpty().contains("${ARCHIVE_BASE}720p60/init-0.mp4"))
+        assertSmoothTime(p, seen, "Wechsel")
+        assertFalse("statt verdeckter Werbung: $events", events.any { it.startsWith("Masked") })
+    }
+
+    @Test
+    fun archiveTimesFromElapsedSecondsOrTheLastWrite() {
+        val tw = FakeTwitch().apply { archive = FakeArchive(); fmp4 = true; head = 57 }
+        val base = "${ARCHIVE_BASE}720p60/index-dvr.m3u8"
+        val live = TwitchAdBlock.parseArchive(tw.archivePlaylist(), base, T0)
+        assertEquals(listOf(50L, 60L, 70L, 80L, 90L, 100L), live.segs.map { (it.pdt!! - T0) / 1000 })
+        assertEquals("Nummern wie in der ganzen Aufzeichnung", listOf(5L, 6L, 7L, 8L, 9L, 10L), live.segs.map { it.seq })
+        tw.head = 50
+        val written = TwitchAdBlock.parseArchive(tw.archivePlaylist(), base, null)
+        assertEquals("Ende des neuesten Stücks = Zeit des letzten Schreibens", T0 + 90_000, written.segs.last().end)
+        assertFalse(written.header.joinToString(" "), written.header.any { Regex("PLAYLIST-TYPE|ELAPSED|TOTAL-SECS|TDTG").containsMatchIn(it) })
+    }
+
+    @Test
+    fun channelWithoutArchiveIsHeldBlackAndAskedOnce() {
+        val tw = FakeTwitch().apply { archive = FakeArchive(none = true) }
+        val events = ArrayList<String>()
+        val ab = player(tw, events, config = withArchive)
+        refresh(ab)
+        tw.ads += everyone
+        repeat(4) {
+            tw.head++
+            assertTrue(hold(refresh(ab)) > 0)
+        }
+        assertEquals("einmal gefragt, dann Pause", 1, tw.archiveCalls)
+        assertTrue(events.toString(), "Result(type=archive, result=fehler, detail=keine Aufzeichnung)" in events)
+        assertFalse(events.any { it.startsWith("Archive(") })
+        assertEquals("auf dem CDN jeder bekannte Host einmal", TwitchAdBlock.ARCHIVE_HOSTS.size, tw.cdnFetches.size)
+    }
+
+    @Test
+    fun hiddenArchiveComesStraightFromTheCdn() {
+        val tw = FakeTwitch().apply { archive = FakeArchive(lag = 0, hidden = true, cdnOffset = -1); head = 54 }
+        val events = ArrayList<String>()
+        val ab = player(tw, events, config = withArchive)
+        val seen = HashMap<Long, Pair<Long, Double>>()
+        assertSmoothTime(refresh(ab), seen, "vorher")
+        tw.ads += everyone
+        tw.head = 55
+        val p = refresh(ab)
+        assertEquals("kein schwarzes Bild", 0, hold(p))
+        assertEquals("Startsekunde eine daneben gefunden, gleiche Qualität", "https://$CDN_HOST/${cdnDir(-1)}/720p60/10.ts", p.segs.last().uri)
+        assertTrue(noAds(p))
+        assertSmoothTime(p, seen, "Wechsel")
+        assertTrue("ohne VOD-Token", tw.vodTokenCalls.isEmpty())
+        assertTrue("nur beim Host des Kanals gesucht", tw.cdnFetches.all { it.startsWith("https://$CDN_HOST/") })
+        tw.head += 5
+        assertTrue(refresh(ab).segs.last().uri.endsWith("/720p60/11.ts"))
+        assertEquals(1, tw.archiveCalls)
+    }
+
+    @Test
+    fun cdnArchiveWithoutThePlayersQualityUsesTheNextLower() {
+        val tw = FakeTwitch().apply { archive = FakeArchive(lag = 0, hidden = true, cdnMissing = listOf("720p60")); twoQualities = true; head = 54 }
+        val ab = player(tw, ArrayList(), config = withArchive)
+        refresh(ab)
+        tw.ads += everyone
+        tw.head = 55
+        val p = refresh(ab)
+        assertEquals(0, hold(p))
+        assertEquals("https://$CDN_HOST/${cdnDir(0)}/480p30/10.ts", p.segs.last().uri)
+    }
+
+    @Test
+    fun archiveInAnotherFormatOrFarBehindOrEndedIsNeverUsed() {
+        for ((archive, reason) in listOf(
+            FakeArchive(lag = 0, fmp4 = true, pdt = true) to "anderes Format",
+            FakeArchive(lag = 45_000) to "zu weit hinter live",
+            FakeArchive(lag = 0, ended = true) to "beendet",
+        )) {
+            val tw = FakeTwitch().apply { this.archive = archive }
+            val events = ArrayList<String>()
+            val ab = player(tw, events, config = withArchive.copy(archiveMaxBehind = 30_000))
+            refresh(ab)
+            tw.ads += everyone
+            tw.head += 5
+            val p = refresh(ab)
+            assertTrue(reason, hold(p) > 0)
+            assertTrue(reason, archived(p).isEmpty())
+            assertTrue("$reason: $events", events.any { it.startsWith("Result(type=archive, result=fehler") && it.contains(reason) })
+        }
+    }
+
+    @Test
+    fun adFreeLiveSessionGoesBeforeTheArchive() {
+        val tw = FakeTwitch().apply { archive = FakeArchive(lag = 0) }
+        val events = ArrayList<String>()
+        val ab = player(tw, events, config = withArchive.copy(lqAdCooldown = 0))
+        val seen = HashMap<Long, Pair<Long, Double>>()
+        assertSmoothTime(refresh(ab), seen, "vorher")
+        tw.ads += everyone
+        tw.head = 60
+        var p = refresh(ab)
+        assertTrue("erst die Aufzeichnung", archived(p).isNotEmpty())
+        tw.ads -= "autoplay"
+        tw.head++
+        p = refresh(ab)
+        assertTrue("live (360p) statt zeitversetzt: ${p.segs.last().uri}", p.segs.last().uri.contains("/autoplay/"))
+        assertSmoothTime(p, seen, "Wechsel zur Brücke")
+        assertTrue(events.indexOfFirst { it.startsWith("Archive(on=false") } in 0 until events.indexOf("Bridge(on=true)"))
+    }
+
+    @Test
+    fun archiveSwitchedOffAsksNobody() {
+        val tw = FakeTwitch().apply { archive = FakeArchive(lag = 0) }
+        var on = false
+        val ab = player(tw, ArrayList(), config = withArchive, archive = { on })
+        refresh(ab)
+        tw.ads += everyone
+        tw.head += 5
+        assertTrue(hold(refresh(ab)) > 0)
+        assertEquals(0, tw.archiveCalls)
+        on = true
+        tw.head++
+        assertTrue("wieder an: die Aufzeichnung übernimmt", archived(refresh(ab)).isNotEmpty())
+    }
+
+    @Test
+    fun archiveIsSearchedAnonymouslyWithItsOwnDevice() = withLogin("web-client") {
+        val tw = FakeTwitch().apply { archive = FakeArchive(lag = 0) }
+        val ab = player(tw, ArrayList(), config = withArchive.copy(freshIdentity = true))
+        refresh(ab)
+        tw.ads += everyone
+        tw.head += 5
+        refresh(ab)
+        assertEquals("ohne Anmeldung", null, tw.archiveHeaders["Authorization"])
+        assertEquals("777", tw.vodTokenCalls.firstOrNull()?.first)
+        assertEquals(null, tw.vodTokenCalls.first().second["Authorization"])
+        val device = tw.archiveHeaders.entries.first { it.key.equals("X-Device-Id", true) }.value
+        assertFalse("eigene Geräte-ID", device == TwitchAdBlock.sharedDeviceId)
+    }
+
+    /** Ein Kanal, dessen Name "stitched" enthält: seine Aufzeichnung (der Name steht im Pfad) ist keine Werbung. */
+    @Test
+    fun channelNameInTheArchivePathIsNotAnAd() {
+        val dir = "0123456789abcdef0123_stitched_girl_123456_1792000000"
+        fun p(uri: String) = TwitchAdBlock.parseMedia("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:10.000,\n$uri\n", "https://$CDN_HOST/$dir/chunked/index-dvr.m3u8")
+        assertFalse(p("5.ts").segs.single().ad)
+        assertTrue(p("https://video-edge.example/stitched-ad/5.ts").segs.single().ad)
+    }
+
+    /** Die Einblendung (und die Stummschaltung) braucht, wo Werbung bzw. Schwarz auf der Uhr des Players liegt. */
+    @Test
+    fun maskedTellsWhereThePlayerSeesIt() {
+        val tw = FakeTwitch()
+        val masked = ArrayList<TwitchAdBlock.Event.Masked>()
+        val ab = TwitchAdBlock(tw.client, { ByteArray(188) }, config = classic) { e -> if (e is TwitchAdBlock.Event.Masked) masked += e }
+        ab.handle(usher)
+        val end = refresh(ab).segs.last().end!!
+        tw.ads += everyone
+        repeat(3) {
+            tw.head++
+            refresh(ab)
+        }
+        assertEquals("ab dem ersten schwarzen Stück, nicht ab der Playlist", listOf(end, end, end), masked.map { it.from })
+        assertTrue("wird mit jeder Abfrage länger", masked[0].until > end && masked[2].until > masked[0].until)
+    }
+
+    // ---- ExoPlayer: lädt oft genug nach und findet immer sein nächstes Stück
+
+    @Test
+    fun playlistsAreReloadedEveryTwoSeconds() {
+        assertEquals("#EXTM3U\n#EXT-X-TARGETDURATION:2\nx", TwitchAdBlock.quickRefresh("#EXTM3U\n#EXT-X-TARGETDURATION:6\nx"))
+        assertEquals("#EXTM3U\n#EXT-X-TARGETDURATION:1\nx", TwitchAdBlock.quickRefresh("#EXTM3U\n#EXT-X-TARGETDURATION:1\nx"))
+    }
+
+    @Test
+    fun blackKeepsTheLastSegmentsAPlayerOnASlowLineStillNeeds() {
+        val tw = FakeTwitch()
+        val ab = player(tw, ArrayList())
+        val before = refresh(ab)
+        tw.ads += everyone
+        tw.head++
+        val p = refresh(ab)
+        assertTrue(hold(p) > 0)
+        assertTrue("das letzte Live-Stück ist noch da: ${p.segs.map { it.uri }}", p.segs.any { it.uri == before.segs.last().uri })
+        for (i in 1 until p.segs.size) assertEquals("lückenlos", p.segs[i - 1].seq + 1, p.segs[i].seq)
+        val black = p.segs.last { it.uri.startsWith(TwitchAdBlock.HOLD_URL) }.seq
+        tw.ads.clear()
+        tw.head++
+        val back = refresh(ab)
+        assertTrue("und nach dem Schwarz auch dessen Ende: ${back.segs.map { it.seq }}", back.segs.any { it.seq == black })
+    }
+
     // ---- dieselben Fälle mit den Einstellungen der App (Config())
 
     private val prodAll = listOf(
@@ -1123,7 +1528,8 @@ class TwitchAdSkipTest {
         refresh(ab)
         tw.ads += listOf("native", "popout", "autoplay")
         tw.head++
-        assertTrue("zuerst schwarz, überall Werbung", hold(refresh(ab)) > 0)
+        val black = refresh(ab)
+        assertTrue("zuerst schwarz, überall Werbung", hold(black) > 0)
         val tokens = tw.tokenCalls.size
         // Start-Werbung auf popout vorbei (Reste stehen noch oben im Fenster), die eigene Sitzung hat weiter Werbung
         tw.ads -= "popout"
@@ -1131,9 +1537,10 @@ class TwitchAdSkipTest {
         Thread.sleep(20)
         tw.head++
         val p = refresh(ab)
-        assertEquals("gleich kein schwarzes Bild mehr", 0, hold(p))
-        assertTrue("die gehaltene popout-Sitzung übernimmt: ${p.segs.map { it.uri }}", p.segs.last().uri.contains("/popout/"))
-        assertFalse("ohne ihre alten Werbestücke", p.segs.any { it.ad })
+        // die schwarzen Stücke, die der Player schon kennt, bleiben noch in der Playlist – neu ist nur noch Live
+        val fresh = p.segs.filter { it.seq > black.segs.last().seq }
+        assertTrue("gleich kein schwarzes Bild mehr: ${fresh.map { it.uri }}", fresh.isNotEmpty() && fresh.all { it.uri.contains("/popout/") })
+        assertFalse("ohne ihre alten Werbestücke", fresh.any { it.ad })
         assertEquals("kein neues Token (Sitzung gehalten)", tokens, tw.tokenCalls.size)
     }
 
@@ -1362,5 +1769,14 @@ class TwitchAdSkipTest {
 
     private companion object {
         const val T0 = 1_792_872_000_000L
+        const val ARCHIVE_BASE = "https://d1.cloudfront.example/abc_streamer_1/"
+        const val CDN_HOST = "dvod0test.cloudfront.net"
+
+        /** Ordner der Aufzeichnung auf dem CDN: Sendung 1, Start T0 */
+        fun cdnDir(offset: Int): String {
+            val name = "streamer_1_${T0 / 1000 + offset}"
+            val sha = java.security.MessageDigest.getInstance("SHA-1").digest(name.toByteArray()).joinToString("") { "%02x".format(it) }
+            return "${sha.take(20)}_$name"
+        }
     }
 }

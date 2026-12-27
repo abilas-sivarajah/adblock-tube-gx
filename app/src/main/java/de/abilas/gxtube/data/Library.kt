@@ -84,6 +84,8 @@ data class Settings(
     val twitchChatTimestamps: Boolean = false,
     /** Twitch-Werbung zuerst als gesehen melden (Ad-Spoofing), sonst übernehmen allein die Ersatz-Sitzungen */
     val twitchAdSpoofing: Boolean = true,
+    /** Twitch zeigt überall Werbung: den Stream so lange aus seiner laufenden Aufzeichnung zeigen statt schwarz */
+    val twitchArchive: Boolean = true,
     /** Playlist-Proxy gegen Werbung: "off", "fallback" (nur wenn keine eigene Sitzung werbefrei ist) oder "always" */
     val twitchProxyMode: String = "fallback",
     /** Eigene Proxy-Adressen (mehrere mit Leerzeichen): https://… oder httpproxy://[user:pass@]host:port; leer = luminous.dev */

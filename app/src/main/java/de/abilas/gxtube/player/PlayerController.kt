@@ -47,6 +47,7 @@ import de.abilas.gxtube.data.bestUrl
 import de.abilas.gxtube.twitch.TwitchAccount
 import de.abilas.gxtube.twitch.TwitchApi
 import de.abilas.gxtube.twitch.TwitchException
+import de.abilas.gxtube.twitch.TwitchAdState
 import de.abilas.gxtube.twitch.TwitchPlayer
 import de.abilas.gxtube.twitch.TwitchWatchInfo
 import kotlinx.coroutines.async
@@ -64,6 +65,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
@@ -204,6 +206,10 @@ object PlayerController {
 
     val player: ExoPlayer by lazy { createPlayer() }
 
+    private val _twitchCover = MutableStateFlow<TwitchAdState.Cover?>(null)
+    /** Twitch: Der Player zeigt gerade Werbung (verdeckt, stumm) oder das schwarze Ersatzbild. */
+    val twitchCover: StateFlow<TwitchAdState.Cover?> = _twitchCover.asStateFlow()
+
     private val _remote = MutableStateFlow(false)
     /** Das Video läuft gerade auf dem PC (GX Tube Desktop), nicht auf dem Handy. */
     val remote: StateFlow<Boolean> = _remote.asStateFlow()
@@ -224,12 +230,30 @@ object PlayerController {
                 if (loggedIn && _now.value?.error == YouTubeRepo.BOT_BLOCK_TEXT) retry()
             }
         }
-        // Twitch-Werbung, die nicht durch Schwarzbild ersetzt werden kann, läuft stumm darunter
+        // Twitch-Werbung, die nicht ersetzt werden kann, läuft stumm und verdeckt darunter – genau so lange, wie der Player
+        // sie zeigt: Er hängt der Playlist ein paar Sekunden hinterher
         scope.launch {
-            TwitchPlayer.ads.collect { a ->
-                if (_now.value?.video?.isTwitch == true && !_remote.value) player.volume = if (a.masked && !a.hold) 0f else 1f
+            TwitchPlayer.ads.collectLatest { a ->
+                while (_now.value?.video?.isTwitch == true && !_remote.value) {
+                    val clock = TwitchPlayer.clock(player)
+                    val cover = a.coverAt(clock)
+                    _twitchCover.value = cover
+                    muteTwitchAd(cover != null && !cover.hold)
+                    if (!a.pending(clock)) return@collectLatest
+                    delay(if (player.isPlaying) 100 else 400)
+                }
+                _twitchCover.value = null
+                muteTwitchAd(false)
             }
         }
+    }
+
+    private var mutedByTwitchAd = false
+
+    private fun muteTwitchAd(mute: Boolean) {
+        if (mutedByTwitchAd == mute) return
+        mutedByTwitchAd = mute
+        player.volume = if (mute) 0f else 1f
     }
 
     private fun createPlayer(): ExoPlayer {
@@ -1029,7 +1053,7 @@ object PlayerController {
     private fun resetSponsorState() {
         sponsorMessages.forEach { it.cancel() }
         sponsorMessages.clear()
-        if (mutedBySponsor && _now.value?.video?.isTwitch != true) player.volume = 1f
+        if (mutedBySponsor && !mutedByTwitchAd) player.volume = 1f
         mutedBySponsor = false
         lastSkip = null
     }
