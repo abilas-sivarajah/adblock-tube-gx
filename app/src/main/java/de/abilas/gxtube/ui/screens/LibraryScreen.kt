@@ -13,6 +13,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -226,7 +228,8 @@ private fun ListSearchField(value: String, hint: String, onChange: (String) -> U
                 singleLine = true,
                 textStyle = TextStyle(color = Yt.colors.text, fontSize = 15.sp),
                 cursorBrush = SolidColor(Yt.colors.text),
-                modifier = Modifier.fillMaxWidth(),
+                // Der graue Hinweis verschwindet beim Tippen – TalkBack braucht den Namen des Feldes trotzdem
+                modifier = Modifier.fillMaxWidth().semantics { contentDescription = hint },
             )
         }
         if (value.isNotEmpty()) {

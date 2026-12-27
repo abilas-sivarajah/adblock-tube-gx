@@ -317,9 +317,12 @@ fun VideoRow(
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(4.dp))
-            if (showChannel) Text(video.channelName, style = MetaStyle, color = Yt.colors.textSecondary, maxLines = 1)
+            if (showChannel) {
+                Text(video.channelName, style = MetaStyle, color = Yt.colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             Text(
-                Fmt.joinDot(Fmt.views(video.viewCount), Fmt.ago(video.uploadedAt, video.uploadedText)),
+                // Wird es eng, bricht die Zeile am Punkt um und nicht mitten in „vor 2 Tagen“
+                Fmt.joinDot(Fmt.views(video.viewCount).unbroken(), Fmt.ago(video.uploadedAt, video.uploadedText).unbroken()),
                 style = MetaStyle,
                 color = Yt.colors.textSecondary,
                 maxLines = 2,
@@ -328,6 +331,9 @@ fun VideoRow(
         VideoMenuButton(video, extraMenu, Modifier.padding(top = 0.dp))
     }
 }
+
+/** Mit geschützten Leerzeichen: bleibt beim Umbruch in einer Zeile. */
+private fun String.unbroken(): String = replace(' ', '\u00A0')
 
 /** Hochkant-Karte für Shorts (Startseite, Kanal). */
 @Composable

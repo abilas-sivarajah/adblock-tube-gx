@@ -1090,11 +1090,14 @@ fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
                     page = "speed"
                 }
                 SheetRow(Icons.Outlined.Bedtime, "Schlaf-Timer", detail = sleep.label(PlayerController.sleepClock())) { page = "sleep" }
-                SheetRow(Icons.Outlined.Loop, "Video wiederholen", detail = if (loop) "An" else "Aus") {
-                    loop = !loop
-                    // In der Endlosschleife kommt kein Ende – dann gilt „Am Ende des Videos“ nicht mehr
-                    if (loop && sleep.atEnd) PlayerController.startSleepTimer(0)
-                    PlayerController.player.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+                // Ein Livestream hat kein Ende, das man wiederholen könnte
+                if (!now.isLive || loop) {
+                    SheetRow(Icons.Outlined.Loop, "Video wiederholen", detail = if (loop) "An" else "Aus") {
+                        loop = !loop
+                        // In der Endlosschleife kommt kein Ende – dann gilt „Am Ende des Videos“ nicht mehr
+                        if (loop && sleep.atEnd) PlayerController.startSleepTimer(0)
+                        PlayerController.player.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+                    }
                 }
                 if (now.segments.isNotEmpty()) {
                     SheetRow(Icons.Outlined.Slideshow, "SponsorBlock", detail = "${now.segments.size} Abschnitte werden übersprungen") { page = "sponsor" }
