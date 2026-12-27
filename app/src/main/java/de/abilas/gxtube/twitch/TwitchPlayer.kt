@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlin.math.min
 
 /** Werbepause im laufenden Twitch-Stream (für die Einblendung im Player). */
 data class TwitchAdState(
@@ -138,6 +139,80 @@ class ArchiveJump {
         if (on || from == null || from != id) return false
         from = null
         return true
+    }
+}
+
+/**
+ * Wächter über einen Twitch-Livestream: Steht das Bild, obwohl es weitergehen könnte, hilft nur neu laden – das tat bisher
+ * der Nutzer von Hand. Reine Rechnung, damit sie sich testen lässt.
+ */
+class StallWatch {
+    sealed interface Result {
+        /** Steht seit ein paar Sekunden: ins Protokoll, der Werbeblocker nimmt eine andere Quelle */
+        data object Stalled : Result
+
+        /** Hilft nichts: den Stream neu laden */
+        data class Reload(val stillMs: Long) : Result
+
+        /** Läuft wieder */
+        data class Resumed(val stillMs: Long) : Result
+    }
+
+    private var position = -1L
+    private var since = 0L
+    private var buffered = -1L
+    private var fedAt = 0L
+    private var hung = false
+    private var reloads = 0
+    private var reloadedAt = 0L
+
+    /** Neuer Stream: von vorn (wie oft neu geladen wurde, zählt weiter). */
+    fun restart(now: Long) {
+        position = -1
+        buffered = -1
+        since = now
+        fedAt = now
+        hung = false
+    }
+
+    /**
+     * [waiting]: Der Player soll spielen, wartet aber auf Daten · [position] · [buffered]: Stelle, bis zu der geladen ist
+     * (alles in ms). Null: nichts zu tun.
+     */
+    fun check(now: Long, waiting: Boolean, position: Long, buffered: Long): Result? {
+        if (buffered != this.buffered) {
+            this.buffered = buffered
+            fedAt = now
+        }
+        val moved = position != this.position
+        this.position = position
+        if (!waiting) {
+            val still = now - since
+            val was = hung
+            since = now
+            hung = false
+            if (now - reloadedAt > 60_000) reloads = 0
+            return if (was && moved) Result.Resumed(still) else null
+        }
+        val still = now - since
+        // langsame Leitung: Solange noch etwas ankommt, länger warten
+        val stuck = still >= SLOW_MS || (still >= STUCK_MS && (buffered - position >= 2_000 || now - fedAt >= STUCK_MS - 2_000))
+        if (stuck && (reloads == 0 || now - reloadedAt >= min(60_000, 20_000L * reloads))) {
+            reloads++
+            reloadedAt = now
+            return Result.Reload(still)
+        }
+        if (!hung && still >= STALLED_MS) {
+            hung = true
+            return Result.Stalled
+        }
+        return null
+    }
+
+    companion object {
+        const val STALLED_MS = 4_500L
+        const val STUCK_MS = 10_000L
+        const val SLOW_MS = 20_000L
     }
 }
 
@@ -276,4 +351,10 @@ object TwitchPlayer {
     }
 
     fun onStalled() = adBlock.onStalled()
+
+    /** Vorrat im Puffer (ms) – so lange kann der Werbeblocker auf die Aufzeichnung warten, bevor etwas doppelt kommt. */
+    fun ahead(ms: Long) = adBlock.ahead(ms)
+
+    /** Hänger des Players ins Protokoll des Werbeblockers: Ohne das war ein Dauer-Ladekreis dort nicht zu sehen. */
+    fun log(text: String) = TwitchAdLog.add(text, System.currentTimeMillis())
 }

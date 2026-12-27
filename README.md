@@ -101,6 +101,7 @@ Protokoll: [PROTOCOL.md](https://github.com/abilas-sivarajah/adblock-tube-gx-des
   N s“) – nie über echten Live-Stücken, wenn nur die Markierung der Werbung in der Playlist steht.
   Zuerst wird die Werbung per Ad-Spoofing als „gesehen“ gemeldet – oft endet die Pause dann sofort ohne Wechsel.
   Abschaltbar unter Einstellungen → Twitch („Werbung als gesehen melden“).
+- **Kein Dauer-Ladekreis:** Bleibt das Bild eines Live-Streams 10 s stehen, lädt GX Tube ihn von selbst neu.
 - **Ersatz-Sitzungen vorgewärmt und gehalten:** Kurz nach dem Start öffnet GX Tube die ersten Ersatz-Sitzungen und hält
   sie außerhalb der Werbepausen sanft wach – ihre eigene Start-Werbung ist dann vor der ersten Werbepause vorbei. Eine
   Ersatz-Sitzung mit kurzer eigener Werbung bleibt offen und wird alle 2,5 s erneut geprüft; erst nach 35 s Werbung

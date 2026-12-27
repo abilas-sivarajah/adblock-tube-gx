@@ -166,8 +166,15 @@ class TwitchAdBlock(
         val archiveRefresh: Long = 500,
         /** kam gerade ein neues Stück (10 s), so lange nicht nachfragen – die Playlist einer langen Sendung ist groß */
         val archiveQuiet: Long = 6000,
-        /** Aufzeichnung noch nicht so weit wie der Player: so lange bleibt seine Playlist, wie sie ist (Puffer) */
+        /**
+         * Aufzeichnung noch nicht so weit wie der Player: So lange nach seinem letzten neuen Stück bleibt seine Playlist, wie
+         * sie ist (Puffer) – solange er nicht sagt, wie viel er noch hat ([ahead])
+         */
         val archiveKeep: Long = 3000,
+        /** ... sagt er es: bis nur noch so viel übrig ist (das nächste Stück der Aufzeichnung muss noch laden) */
+        val archiveLead: Long = 2500,
+        /** Die Aufzeichnung liegt bereit: länger sucht eine Anfrage des Players nicht nach einer werbefreien Live-Quelle */
+        val liveTry: Long = 1200,
         /** nach der Aufzeichnung zurück zu live: höchstens so viel überspringen */
         val archiveMaxDebt: Long = 20000,
         /** Die werbefreie Quelle antwortet gerade nicht (Netz): So lange bleibt die Playlist des Players, wie sie ist (Puffer) */
@@ -331,6 +338,17 @@ class TwitchAdBlock(
     /** Qualitätsstufen aus der zuletzt gesehenen Master-Playlist (für das Qualitäts-Menü). */
     fun variants(key: String): List<Variant> = contexts[key]?.variants.orEmpty()
 
+    /** Wann der Player zuletzt gesagt hat, wie viel er noch im Puffer hat, und wie viel (ms) */
+    @Volatile private var playerAhead: Pair<Long, Long>? = null
+
+    /** Vorrat des Players in ms – meldet er bei Twitch-Livestreams alle halbe Sekunde. */
+    fun ahead(ms: Long) {
+        playerAhead = now() to ms
+    }
+
+    /** ... jetzt noch (null: nicht gemeldet) */
+    private fun aheadLeft(): Long? = playerAhead?.let { (at, ms) -> (now() - at).takeIf { it < 3000 }?.let { max(0L, ms - it) } }
+
     /** Der Player hängt: die gerade benutzte Ersatz-Sitzung beiseitelegen. */
     fun onStalled() {
         contexts.values.forEach { ctx ->
@@ -464,6 +482,8 @@ class TwitchAdBlock(
          * Aufzeichnung weiter ([lastEnd] läuft mit der Zeit der Werbung mit, während der Player Schwarz bekommt)
          */
         var contentEnd = 0L
+        /** Wann der Player zuletzt ein neues Stück bekam */
+        var fedAt = 0L
         /** Um so viel ist der Player durch die Aufzeichnung (doppelt, schwarz) weiter hinter live: beim Zurück überspringen */
         var debt = 0L
         /** Live-Kante der eigenen Playlist (0: unbekannt) – ist eine Quelle selbst hinter live? */
@@ -1117,6 +1137,11 @@ class TwitchAdBlock(
             return scanner.submit<ArchivePlaylist?> { archivePlaylist(ctx, want) }.also { ctx.archiveJob = want to it }
         }
         var arF: Future<ArchivePlaylist?>? = if (archiveNow && (ctx.tl.source == "hold" || srcType == "archive")) askArchive() else null
+        // Liegt sie bereit, wird auf eine werbefreie Live-Quelle höchstens T.liveTry gewartet: Jede Sekunde, in der der Player
+        // nichts Neues bekommt, leert seinen Puffer (tote Proxys hielten ihn 4 s auf, dann war er schwarz). Was noch
+        // unterwegs ist, läuft im Hintergrund weiter – für die nächste Abfrage.
+        val began = now()
+        val enough = { now() - began >= T.liveTry && arF?.let { it.isDone && within(it, 0) != null } == true }
         // Der Proxy (letzte Möglichkeit vor Schwarz): Hat der Player schon das schwarze Bild – eben war nichts Eigenes
         // werbefrei –, wird er gleich mitgefragt, neben der Suche unten; sonst erst danach, neben dem zweiten Blick auf die
         // gehaltenen Ersatz-Sitzungen. Jede Sekunde nacheinander hier leert den Puffer des Players.
@@ -1131,6 +1156,8 @@ class TwitchAdBlock(
         if (wantProxy && ctx.tl.source == "hold") askProxy()
         val cur = curType?.let { backupPlaylist(ctx, it, want, false) }
         val curOk = cur != null && !cur.ads
+        // Nichts Werbefreies läuft: Die Aufzeichnung macht sich nebenher bereit
+        if (!curOk && natAds && archiveNow && ctx.tl.lastOut >= 0 && arF == null) arF = askArchive()
         if (!curOk && !natAds) {
             // Ersatz weg oder mit Werbung, eigene Sitzung frei: zurück
             serve(ctx, url, nid, nat, force = true)?.let { out ->
@@ -1158,13 +1185,13 @@ class TwitchAdBlock(
             hq = provenHq(ctx, want, curType)
             if (hq == null) {
                 val scan = searchHq(ctx, want, curType)
-                hq = if (curOk || scan == null) null else within(scan, T.search)
+                hq = if (curOk || scan == null) null else patient(scan, T.search, enough)
                 if (hq != null && hq.want != want) hq = backupPlaylist(ctx, hq.type, want, true)
                 if (hq != null && hq.ads) hq = null
             }
         }
         // Die erste werbefreie Brücke gewinnt: Eine langsame darf die Anfrage des Players nicht aufhalten
-        val lqs = lqF?.firstGood(T.bridgeWait) { !it.ads }.orEmpty().filter { !it.ads }
+        val lqs = lqF?.firstGood(T.bridgeWait, enough) { !it.ads }.orEmpty().filter { !it.ads }
         val picks = ArrayList<Backup>()
         if (curOk && !cur!!.lq) picks += cur
         if (hq != null && hq.proven) picks += hq
@@ -1193,9 +1220,9 @@ class TwitchAdBlock(
         // Sitzung werbefrei ist; eine wieder freie gehaltene Sitzung hat Vorrang.
         if (picks.isEmpty() && (T.holdBackups || wantProxy)) {
             val pxNow = if (wantProxy) askProxy() else null
-            if (T.holdBackups) picks += recheckHeldBackups(ctx, want, curType)
+            if (T.holdBackups) picks += recheckHeldBackups(ctx, want, curType, enough)
             if (picks.isEmpty() && pxNow != null) {
-                val px = within(pxNow, T.proxyWait)
+                val px = patient(pxNow, T.proxyWait, enough)
                 if (px != null && !px.ads) picks += px
             }
         }
@@ -1248,7 +1275,9 @@ class TwitchAdBlock(
         if (black) {
             // Neue Live-Stücke aus der eigenen Playlist, sonst schwarze Ersatz-Stücke
             val tl2 = ctx.tl
-            val fresh = liveRun(nat.segs).any { s ->
+            // (auf der Aufzeichnung nur hinter der Werbung: Die davor stecken in deren nächsten Stücken – sonst ginge es hin und her)
+            val behind = typeOf(tl2.source) == "archive" && nat.segs.last().ad
+            val fresh = !behind && liveRun(nat.segs).any { s ->
                 tl2.lastOut < 0 || if (tl2.source == nid) s.seq + tl2.offset > tl2.lastOut else s.pdt != null && s.pdt >= tl2.lastEnd - 500
             }
             val live = if (fresh) serve(ctx, url, nid, nat, strip = true) else null
@@ -1259,16 +1288,29 @@ class TwitchAdBlock(
             }
         }
         // Die laufende Aufzeichnung statt Schwarz (oder der verdeckten Werbung): Der Stream läuft ein paar Sekunden hinter
-        // live weiter. Reicht sie noch nicht so weit wie das, was der Player hat (10-s-Stücke), bleibt seine Playlist
-        // einen Moment, wie sie ist (T.archiveKeep) – er hat noch ein paar Sekunden im Puffer, meist hat sie dann
-        // aufgeholt. Schwarz erst danach.
+        // live weiter. Reicht sie noch nicht so weit wie das, was der Player hat (10-s-Stücke), bleibt seine Playlist, wie
+        // sie ist, solange sein Puffer reicht – oft holt sie das auf. Sonst kommt ihr neuestes Stück noch einmal: bis zu
+        // 20 s doppelt, aber kein Schwarz.
         if (archiveNow && ctx.tl.lastOut >= 0) {
-            val ar = within(arF ?: askArchive(), T.archiveWait)
-            val a = ctx.archive
+            val job = arF ?: askArchive()
+            val ar = within(job, T.archiveWait)
+            ctx.archive?.pending = !job.isDone // sie lässt auf sich warten: gleich geht es aus ihr weiter
             if (ar != null) {
                 val was = ctx.tl.source
-                val out = serve(ctx, url, ar.id, ar.parsed, overlap = true)
-                a?.pending = out == null
+                var out = serve(ctx, url, ar.id, ar.parsed, overlap = true)
+                if (out == null) {
+                    val kept = if (was != "hold") ctx.tl.texts[url]?.first else null
+                    val left = aheadLeft()
+                    val enoughBuffer = if (left != null) left > T.archiveLead else now() - ctx.tl.fedAt < T.archiveKeep
+                    if (kept != null && enoughBuffer) {
+                        if (ctx.archiveKeepSince == 0L) {
+                            ctx.archiveKeepSince = now()
+                            note("Aufzeichnung noch nicht so weit: erst den Puffer" + if (left != null) " (${left / 100 / 10.0} s)" else "")
+                        }
+                        return kept
+                    }
+                    out = serve(ctx, url, ar.id, ar.parsed, overlap = true, again = true)
+                }
                 if (out != null) {
                     if (was != ar.id) {
                         note("Aufzeichnung statt Schwarz (${ar.res}, ${ar.behind / 1000} s hinter live)")
@@ -1280,16 +1322,6 @@ class TwitchAdBlock(
                     ctx.archiveKeepSince = 0
                     return out
                 }
-                val kept = if (ctx.tl.source != "hold" && T.archiveKeep > 0) ctx.tl.texts[url]?.takeIf { now() - it.second < 4000 }?.first else null
-                if (kept != null) {
-                    if (ctx.archiveKeepSince == 0L) {
-                        ctx.archiveKeepSince = now()
-                        note("Aufzeichnung noch nicht so weit: erst den Puffer")
-                    }
-                    if (now() - ctx.archiveKeepSince < T.archiveKeep) return kept
-                }
-            } else {
-                a?.pending = false
             }
         }
         setArchive(ctx, false)
@@ -1419,20 +1451,35 @@ class TwitchAdBlock(
     }
 
     /** Mehrere Anfragen, die gleichzeitig laufen ([race]). */
+    /** Wie [within], aber nur, bis es [enough] ist (siehe T.liveTry). */
+    private fun <T> patient(f: Future<T>, ms: Long, enough: () -> Boolean): T? {
+        val end = now() + ms
+        while (true) {
+            val left = end - now()
+            val r = within(f, left.coerceIn(0, PATIENCE_STEP))
+            if (f.isDone || left <= 0 || enough()) return r
+        }
+    }
+
     private class Race<R : Any>(private val count: Int, private val done: LinkedBlockingQueue<List<R>>) {
         /**
          * Die Ergebnisse, die da sind, sobald das erste gute eintrifft (oder alle fertig sind, oder [ms] um sind).
          * Eine langsame Anfrage hält die anderen nicht auf; sie läuft im Hintergrund zu Ende.
          */
-        fun firstGood(ms: Long, good: (R) -> Boolean): List<R> {
+        fun firstGood(ms: Long, enough: () -> Boolean = { false }, good: (R) -> Boolean): List<R> {
             val got = ArrayList<R>()
             val deadline = System.nanoTime() + ms * 1_000_000
             repeat(count) {
-                val r = try {
-                    done.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
-                } catch (_: InterruptedException) {
-                    throw interrupted()
-                } ?: return got
+                var r: List<R>? = null
+                while (r == null) {
+                    val left = deadline - System.nanoTime()
+                    r = try {
+                        done.poll(min(left, PATIENCE_STEP * 1_000_000), TimeUnit.NANOSECONDS)
+                    } catch (_: InterruptedException) {
+                        throw interrupted()
+                    }
+                    if (r == null && (left <= 0 || enough())) return got
+                }
                 got += r
                 if (r.any(good)) return got
             }
@@ -1910,7 +1957,7 @@ class TwitchAdBlock(
      * Ist die kurze Start-Werbung einer vorbei, übernimmt sie den Rest einer langen Werbepause. Volle Qualität zuerst,
      * dann die am längsten nicht angesehenen; höchstens drei zugleich.
      */
-    private fun recheckHeldBackups(ctx: Ctx, want: Variant, exclude: String?): List<Backup> {
+    private fun recheckHeldBackups(ctx: Ctx, want: Variant, exclude: String?, enough: () -> Boolean): List<Backup> {
         if (!T.holdBackups) return emptyList()
         val t = now()
         val candidates = T.backupTypes.mapNotNull { ctx.sessions[it] }.filter { s ->
@@ -1933,7 +1980,7 @@ class TwitchAdBlock(
                 }
             }
         }
-        return race(tasks).firstGood(min(T.search, T.fetch)) { !it.ads }.filter { !it.ads }
+        return race(tasks).firstGood(min(T.search, T.fetch), enough) { !it.ads }.filter { !it.ads }
     }
 
     /** Die vollen Qualitäten in kleinen Gruppen gleichzeitig durchsehen (immer nur eine Suche zugleich). */
@@ -2173,17 +2220,18 @@ class TwitchAdBlock(
      *
      * [overlap] (die Aufzeichnung: 10-s-Stücke, ein paar Sekunden hinter live): das Stück mit dem ersten Moment, den der
      * Player noch nicht hatte – es darf bis zu 10 s früher anfangen (die kommen doppelt, nichts fehlt), aber nicht weiter
-     * zurück als das zweitneueste. Noch keins so weit: null (warten).
+     * zurück als das zweitneueste. Noch keins so weit: null (warten) – oder, mit [again], ihr neuestes: bis zu 20 s kommen
+     * doppelt, aber das Bild läuft weiter statt schwarz zu werden.
      *
      * Nach der Aufzeichnung zurück zu live: Was doppelt oder schwarz kam ([Timeline.debt]), wird übersprungen, so weit die
      * Quelle reicht – sonst läge der Player nach jeder Werbepause ein Stück weiter hinter live.
      */
-    private fun align(tl: Timeline, segs: List<Seg>, overlap: Boolean): Seg? {
+    private fun align(tl: Timeline, segs: List<Seg>, overlap: Boolean, again: Boolean): Seg? {
         if (overlap && tl.lastOut >= 0) {
             val floor = max(0, segs.size - 2)
             if (tl.contentEnd == 0L) return segs.getOrNull(floor)
             val i = segs.indexOfFirst { s -> s.end.let { it != null && it > tl.contentEnd + 250 } }
-            return if (i < 0) null else segs[max(i, floor)]
+            return if (i >= 0) segs[max(i, floor)] else if (again) segs.lastOrNull() else null
         }
         if (tl.lastOut < 0) return segs.firstOrNull()
         if (tl.lastEnd != 0L && segs.any { it.pdt != null }) {
@@ -2198,8 +2246,8 @@ class TwitchAdBlock(
     }
 
     /** Zeitleiste mit Quelle [id] fortsetzen: ihr nächstes neues Stück bekommt die nächste Nummer, hinter einer Diskontinuität. */
-    private fun switchTo(tl: Timeline, id: String, segs: List<Seg>, force: Boolean, overlap: Boolean = false): Boolean {
-        var cand = align(tl, segs, overlap)
+    private fun switchTo(tl: Timeline, id: String, segs: List<Seg>, force: Boolean, overlap: Boolean = false, again: Boolean = false): Boolean {
+        var cand = align(tl, segs, overlap, again)
         if (cand == null) {
             if (!force || segs.isEmpty()) return false
             cand = segs.last()
@@ -2248,6 +2296,7 @@ class TwitchAdBlock(
         strip: Boolean = false,
         force: Boolean = false,
         overlap: Boolean = false,
+        again: Boolean = false,
     ): String? {
         val tl = ctx.tl
         val segs = if (strip) liveRun(src.segs) else src.segs
@@ -2256,7 +2305,7 @@ class TwitchAdBlock(
             // Eine Quelle, die lange zurückbleibt, wird trotzdem genommen (ein paar Sekunden doppelt) – nicht die
             // Aufzeichnung: Sie brächte nur, was der Player schon hatte, und dann wieder Warten
             val waited = !overlap && ctx.wait?.let { it.first == id && now() - it.second > 6000 } == true
-            if (!switchTo(tl, id, segs, force || waited, overlap)) {
+            if (!switchTo(tl, id, segs, force || waited, overlap, again)) {
                 if (ctx.wait?.first != id) ctx.wait = id to now()
                 return null
             }
@@ -2269,6 +2318,25 @@ class TwitchAdBlock(
         val verbatim = !tl.switched && id == ctx.nativeId && !strip
         return emit(ctx, url, src, segs, strip, if (verbatim) src.text else null)
     }
+
+    /**
+     * Die Stücke aus [hist] gleich vor der Nummer [out], ohne Lücke und ohne Werbung – und ohne die der Quelle [epoch].
+     * Schwarze bleiben: ExoPlayer bricht ab, wenn das nächste, das er laden will, nicht mehr da ist.
+     */
+    private fun endingAt(hist: List<Entry>, out: Long, epoch: Int? = null): ArrayList<Entry> {
+        val prev = ArrayList<Entry>()
+        for (e in hist.asReversed()) {
+            if (e.epoch == epoch || e.out >= out) continue
+            if ((e.ad && !isHold(e)) || e.out != (prev.lastOrNull()?.out ?: out) - 1) break
+            prev.add(e)
+        }
+        prev.reverse()
+        return prev
+    }
+
+    /** Was der Player gleich vor der Nummer [out] bekam, egal in welcher Qualität. */
+    private fun gotBefore(tl: Timeline, url: String, out: Long): List<Entry> =
+        endingAt(tl.hist[url].orEmpty(), out).ifEmpty { tl.hist.values.firstNotNullOfOrNull { h -> endingAt(h, out).ifEmpty { null } }.orEmpty() }
 
     private fun emit(ctx: Ctx, url: String, src: Media, segs: List<Seg>, strip: Boolean, verbatim: String?): String? {
         val tl = ctx.tl
@@ -2284,14 +2352,7 @@ class TwitchAdBlock(
         var entries = hist
         if (cur.isNotEmpty()) {
             // Das Ende dessen behalten, was der Player von der vorigen Quelle hat – so ist der Wechsel nahtlos
-            val prev = ArrayDeque<Entry>()
-            for (i in hist.indices.reversed()) {
-                val e = hist[i]
-                if (e.epoch == tl.epoch) continue
-                // schwarze Stücke bleiben: ExoPlayer bricht ab, wenn das nächste, das er laden will, nicht mehr da ist
-                if ((e.ad && !isHold(e)) || e.out != (prev.firstOrNull()?.out ?: cur[0].out) - 1) break
-                prev.addFirst(e)
-            }
+            var prev = endingAt(hist, cur[0].out, tl.epoch)
             if (prev.isEmpty() && cur[0].out == tl.boundary && tl.lastOut >= 0) {
                 // Eine Playlist, die der Player seit dem Wechsel nicht hatte (die andere Qualität): Sie bekommt auch die
                 // Stücke der neuen Quelle vor dem Wechsel, damit der Player die Stelle findet, an der es weitergeht (sonst
@@ -2301,12 +2362,20 @@ class TwitchAdBlock(
                 for (s in segs) {
                     val out = s.seq + tl.offset
                     if (out >= tl.boundary || out <= had || s.ad || s.ds + tl.dsShift != b.ds) continue
-                    prev.addLast(Entry(out, b.ds - 1, false, s.map, s.key, s.seq, tags(s), s.uri, s.dur, s.pdt, false, tl.epoch - 1,
+                    prev.add(Entry(out, b.ds - 1, false, s.map, s.key, s.seq, tags(s), s.uri, s.dur, s.pdt, false, tl.epoch - 1,
                         s.pdt?.let { it + tl.pdtShift }, true))
                 }
+                // Von oder zu der Aufzeichnung (10-s-Stücke) hätten dieselben Nummern hier andere Zeiten als in der Qualität
+                // davor – dann das, was der Player vor dem Wechsel wirklich bekam
+                val got = gotBefore(tl, url, b.out)
+                val fits = prev.all { e ->
+                    val g = got.firstOrNull { it.out == e.out }?.opdt
+                    g == null || e.opdt == null || abs(g - e.opdt) < 500
+                }
+                if (!fits) prev = got.filterTo(ArrayList()) { it.out > had }
             }
             val room = max(src.segs.size, 4) - cur.size
-            entries = (if (room > 0) prev.toList().takeLast(room) else emptyList()) + cur
+            entries = (if (room > 0) prev.takeLast(room) else emptyList()) + cur
         }
         if (entries.isEmpty()) return null
         tl.hist[url] = entries
@@ -2324,6 +2393,7 @@ class TwitchAdBlock(
             tl.lastDs = last.ds
             if (last.opdt != null) tl.outEnd = last.opdt + (last.dur * 1000).toLong()
             ctx.lagSince = 0
+            tl.fedAt = now()
         }
         if (last.pdt != null) tl.lastEnd = max(tl.lastEnd, last.pdt + (last.dur * 1000).toLong())
         val header = if (strip) src.header.filterNot { isAdLine(it) } else src.header
@@ -2351,11 +2421,7 @@ class TwitchAdBlock(
         tl.epoch++
         // Die letzten Stücke davor bleiben in der Playlist: Auf langsamer Leitung lädt ExoPlayer sie womöglich noch – fehlte
         // das nächste, bräche er ab ("behind live window") und finge neu an
-        val entries = ArrayList<Entry>()
-        for (e in tl.hist[url].orEmpty().asReversed()) {
-            if (entries.size >= HOLD_KEEP || (e.ad && !isHold(e)) || e.out != (entries.firstOrNull()?.out ?: (tl.lastOut + 1)) - 1) break
-            entries.add(0, e)
-        }
+        val entries = ArrayList(gotBefore(tl, url, tl.lastOut + 1).takeLast(HOLD_KEEP))
         repeat(count) {
             tl.holdSeq++
             tl.lastOut++
@@ -2373,6 +2439,7 @@ class TwitchAdBlock(
         updateClock(tl)
         tl.hist[url] = entries
         ctx.lagSince = 0
+        tl.fedAt = t
         val td = max(2, ceil(src.header.firstOrNull { it.startsWith("#EXT-X-TARGETDURATION:") }?.substringAfter(':')?.toDoubleOrNull() ?: 2.0).toInt())
         val text = render(listOf("#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:$td", "#EXT-X-MEDIA-SEQUENCE:"), entries, emptyList())
         tl.texts[url] = text to t
@@ -2413,6 +2480,8 @@ class TwitchAdBlock(
         private const val MAX_VARIANTS = 200
         /** So viele Stücke bleiben vor den schwarzen in der Playlist */
         private const val HOLD_KEEP = 6
+        /** So oft (ms) fragt [patient] nach, ob es reicht */
+        private const val PATIENCE_STEP = 50L
         /** Strecken mit Werbung bzw. Schwarz, die näher beieinander liegen (ms), gelten als eine */
         private const val COVER_GAP = 1500L
 

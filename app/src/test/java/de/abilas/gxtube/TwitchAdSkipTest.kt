@@ -16,6 +16,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Werbepause gegen ein nachgebautes Twitch (ohne Netz): Der Player soll statt Werbung oder schwarzem
@@ -255,7 +256,7 @@ class TwitchAdSkipTest {
                     master(req.url.queryParameter("token")!!)
                 }
                 url.contains("/v1/playlist/") -> {
-                    val session = url.substringAfterLast('/').substringBefore("-720")
+                    val session = url.substringAfterLast('/').substringBefore("-720").substringBefore("-480")
                     if (session == "proxyads") ads += session
                     fetched.merge(session, 1, Int::plus)
                     slow[session]?.let { Thread.sleep(it) }
@@ -302,7 +303,7 @@ class TwitchAdSkipTest {
     @Test
     fun secondBridgeWhenTheFirstHasAds() {
         val tw = FakeTwitch()
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events)
         refresh(ab)
         // Werbepause: die eigene Sitzung, alle vollen Qualitäten und "autoplay" mit Werbung
@@ -321,7 +322,7 @@ class TwitchAdSkipTest {
     fun adSpoofingClearsNativeAdsBeforeBridgeFallback() {
         val tw = FakeTwitch()
         tw.spoofClearsNativeAds = true
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events)
         refresh(ab)
         tw.ads += "native"
@@ -340,7 +341,7 @@ class TwitchAdSkipTest {
     fun failedAdSpoofingIsNotRetriedOnEveryRefresh() {
         val tw = FakeTwitch()
         tw.spoofFails = true
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events)
         refresh(ab)
         tw.ads += "native"
@@ -359,7 +360,7 @@ class TwitchAdSkipTest {
     fun adSpoofingSwitchedOffSendsNothing() {
         val tw = FakeTwitch()
         tw.spoofClearsNativeAds = true
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events, spoofing = { false })
         refresh(ab)
         tw.ads += "native"
@@ -373,7 +374,7 @@ class TwitchAdSkipTest {
     fun adSpoofingStripsRemainingWindowAdsWhenTailIsLive() {
         val tw = FakeTwitch()
         tw.spoofTailLiveNative = true
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events)
         val first = refresh(ab)
         val prevLastSeq = first.segs.last().seq
@@ -393,7 +394,7 @@ class TwitchAdSkipTest {
     @Test
     fun laggingBridgeRightAwayInsteadOfBlack() {
         val tw = FakeTwitch()
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events)
         refresh(ab)
         tw.ads += listOf("native", "popout", "frontpage", "mobile_web", "site", "picture-by-picture")
@@ -454,7 +455,7 @@ class TwitchAdSkipTest {
     @Test
     fun backToOwnSessionWhileTheAdIsStillInTheWindow() {
         val tw = FakeTwitch()
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val (ab, seq) = onBridge(tw, events)
         tw.ads -= "native"
         tw.tailLive += "native" // am Ende wieder Live-Stücke, davor noch die Werbung
@@ -545,7 +546,7 @@ class TwitchAdSkipTest {
         val tw = FakeTwitch()
         tw.fmp4 = true
         tw.tailLive += "native"
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events)
         assertTrue(refresh(ab).segs.last().uri.contains("/native/"))
         tw.tailLive.clear()
@@ -614,7 +615,7 @@ class TwitchAdSkipTest {
         val tw = FakeTwitch()
         tw.fmp4 = true
         tw.ads += everyone
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events)
         val p = refresh(ab)
         assertEquals("kein MPEG-TS-Stück im fMP4-Stream", 0, hold(p))
@@ -756,7 +757,7 @@ class TwitchAdSkipTest {
     @Test
     fun laggingBridgeWaitsOnceThenSwitches() {
         val tw = FakeTwitch()
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events, config = classic.copy(lagWait = 60))
         val before = refresh(ab)
         tw.ads += listOf("native") + hq + "picture-by-picture"
@@ -789,7 +790,7 @@ class TwitchAdSkipTest {
     fun proxyOnlyWhenTheBridgesFailAndWithoutLogin() = withLogin(TwitchAdBlock.WEB_CLIENT) {
         val tw = FakeTwitch()
         tw.proxies[px1] = "ok"
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events, proxy = { TwitchAdBlock.Proxy("fallback", px1) })
         refresh(ab)
         tw.ads += listOf("native", "picture-by-picture")
@@ -847,6 +848,8 @@ class TwitchAdSkipTest {
         tw.proxies[px2] = "ok"
         val ab = player(tw, ArrayList(), proxy = { TwitchAdBlock.Proxy("fallback", "$px1, $px2") })
         ab.proxyMaster("streamer")
+        // Der zweite kann schon geantwortet haben, bevor die Anfrage an den ersten auch nur losging
+        for (i in 0 until 100) if (synchronized(tw.proxyCalls) { tw.proxyCalls.size } < 2) Thread.sleep(20)
         assertEquals("beim ersten Mal alle gleichzeitig", setOf(px1, px2), tw.proxyCalls.map { c -> tw.proxies.keys.first { c.first.startsWith(it) } }.toSet())
         tw.proxyCalls.clear()
         tw.proxies[px1] = "ok"
@@ -1075,7 +1078,7 @@ class TwitchAdSkipTest {
     fun adSpoofingLooksOnceMoreWhenTwitchTakesAMoment() {
         val tw = FakeTwitch()
         tw.clearAfterSpoofMs = 15
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events, config = classic.copy(spoofSettle = 60))
         refresh(ab)
         tw.ads += "native"
@@ -1121,7 +1124,7 @@ class TwitchAdSkipTest {
     @Test
     fun summaryAtTheEndOfEveryAdBreak() {
         val tw = FakeTwitch()
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events)
         refresh(ab)
         tw.ads += listOf("native") + hq
@@ -1148,7 +1151,7 @@ class TwitchAdSkipTest {
     @Test
     fun archiveContinuesTheStreamInsteadOfBlackAndThenGoesBackLive() {
         val tw = FakeTwitch().apply { archive = FakeArchive(); head = 53 } // der Player hat die Live-Stücke bis 106 s
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events, config = withArchive)
         val seen = HashMap<Long, Pair<Long, Double>>()
         val before = refresh(ab)
@@ -1199,7 +1202,7 @@ class TwitchAdSkipTest {
     @Test
     fun archiveAfterAPreRollAndBackToTheLiveEdge() {
         val tw = FakeTwitch().apply { archive = FakeArchive(); head = 53; ads += everyone }
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events, config = withArchive)
         val seen = HashMap<Long, Pair<Long, Double>>()
         var p = refresh(ab)
@@ -1230,9 +1233,9 @@ class TwitchAdSkipTest {
     }
 
     @Test
-    fun shortBlackUntilTheArchiveCaughtUp() {
+    fun newestArchiveSegmentAgainInsteadOfBlack() {
         val tw = FakeTwitch().apply { archive = FakeArchive(); head = 53 }
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events, config = withArchive.copy(archiveKeep = 30))
         val seen = HashMap<Long, Pair<Long, Double>>()
         assertSmoothTime(refresh(ab), seen, "vorher")
@@ -1241,13 +1244,14 @@ class TwitchAdSkipTest {
         assertEquals("erst der Puffer", 0, hold(refresh(ab)))
         Thread.sleep(40)
         var p = refresh(ab)
-        assertTrue("Puffer aufgebraucht: kurz schwarz", hold(p) > 0)
-        assertTrue("Hinweis: gleich geht es aus der Aufzeichnung weiter: $events", events.any { it.startsWith("Masked(hold=true") && it.contains("archive=true") })
-        assertSmoothTime(p, seen, "Ersatzbild")
+        assertEquals("Puffer aufgebraucht: trotzdem nicht schwarz: $events", 0, hold(p))
+        assertEquals("das neueste Stück der Aufzeichnung (bis 100 s)", "${ARCHIVE_BASE}720p60/9.ts", archived(p).firstOrNull()?.uri)
+        assertSmoothTime(p, seen, "Wiederholung")
         tw.head = 57
         p = refresh(ab)
-        assertEquals("${ARCHIVE_BASE}720p60/10.ts", archived(p).firstOrNull()?.uri)
-        assertSmoothTime(p, seen, "Wechsel zur Aufzeichnung")
+        assertEquals("weiter mit dem nächsten Stück", "${ARCHIVE_BASE}720p60/10.ts", archived(p).last().uri)
+        assertEquals("nur einmal wiederholt", 1, archived(p).count { it.uri.endsWith("/9.ts") })
+        assertSmoothTime(p, seen, "Aufzeichnung")
         val seq = p.segs.last().seq
         tw.ads.clear()
         tw.head++
@@ -1257,9 +1261,91 @@ class TwitchAdSkipTest {
     }
 
     @Test
+    fun waitsForTheArchiveWhileThePlayerStillHasEnough() {
+        val tw = FakeTwitch().apply { archive = FakeArchive(); head = 53 }
+        val events = CopyOnWriteArrayList<String>()
+        val ab = player(tw, events, config = withArchive.copy(archiveKeep = 10))
+        refresh(ab)
+        tw.ads += everyone
+        for (ms in listOf(9000L, 7000L, 4500L)) {
+            tw.head++
+            ab.ahead(ms)
+            Thread.sleep(20) // länger als archiveKeep: der gemeldete Vorrat zählt
+            val p = refresh(ab)
+            assertEquals("$ms ms Vorrat: nichts doppelt, nichts schwarz", 0, hold(p) + archived(p).size)
+            assertFalse("keine Werbung", p.segs.any { it.ad })
+        }
+        assertTrue(events.toString(), events.any { it.contains("erst den Puffer (") })
+        ab.ahead(1500)
+        val p = refresh(ab)
+        assertEquals(0, hold(p))
+        assertTrue("der Vorrat geht zu Ende: jetzt aus der Aufzeichnung", archived(p).isNotEmpty())
+    }
+
+    @Test
+    fun noJumpBackFromTheArchiveToLiveSegmentsBeforeTheAd() {
+        val tw = FakeTwitch().apply { archive = FakeArchive(lag = 5000); head = 57 }
+        val ab = player(tw, ArrayList(), config = withArchive.copy(archiveKeep = 0))
+        refresh(ab)
+        tw.ads += everyone
+        everyone.forEach { tw.adFrom[it] = 57 } // davor stehen noch Live-Stücke im Fenster
+        val played = LinkedHashMap<Long, String>()
+        repeat(4) {
+            tw.head++
+            refresh(ab).segs.forEach { played.putIfAbsent(it.seq, it.uri.split('/').takeLast(2).joinToString("/")) }
+        }
+        val uris = played.values.toList()
+        assertEquals("nichts zweimal: $uris", uris.size, uris.toSet().size)
+        val archive = uris.indexOfFirst { it.startsWith("720p60/") }
+        assertTrue("aus der Aufzeichnung: $uris", archive >= 0)
+        assertFalse("nicht zurück: $uris", uris.drop(archive).any { it.startsWith("native/") })
+    }
+
+    @Test
+    fun qualityChangeOnTheArchiveKeepsNumbersAndTimes() {
+        val tw = FakeTwitch().apply { archive = FakeArchive(lag = 0); twoQualities = true; head = 57 }
+        val ab = player(tw, ArrayList(), config = withArchive.copy(archiveKeep = 0))
+        val low = media.replace("-720.", "-480.")
+        fun refresh480() = TwitchAdBlock.parseMedia(String(ab.handle(low)!!), low)
+        val seen = HashMap<Long, Pair<Long, Double>>()
+        assertSmoothTime(refresh(ab), seen, "720p")
+        tw.ads += everyone
+        tw.head += 3
+        assertSmoothTime(refresh(ab), seen, "720p aus der Aufzeichnung")
+        val p = refresh480()
+        assertTrue(p.segs.last().uri, p.segs.last().uri.contains("/480p30/"))
+        assertTrue("mit dem, was davor lief", p.segs.size > 1)
+        assertSmoothTime(p, seen, "480p") // der Abgleich der Zeitstempel gilt für alle Qualitäten
+        tw.head += 5
+        assertSmoothTime(refresh480(), seen, "480p, das nächste Stück")
+        assertSmoothTime(refresh(ab), seen, "zurück zu 720p")
+        tw.ads.clear()
+        tw.head++
+        assertSmoothTime(refresh480(), seen, "wieder live")
+        assertSmoothTime(refresh(ab), seen, "wieder live in 720p")
+    }
+
+    @Test
+    fun slowBackupsDoNotHoldUpThePlayerWhileTheArchiveIsReady() {
+        val tw = FakeTwitch().apply { archive = FakeArchive(); head = 55 }
+        val events = CopyOnWriteArrayList<String>()
+        val ab = player(tw, events, config = withArchive.copy(liveTry = 60, bridgeWait = 2500, search = 2500))
+        refresh(ab)
+        tw.ads += everyone
+        (everyone - "native").forEach { tw.slow[it] = 2500L }
+        tw.head++
+        val began = System.currentTimeMillis()
+        val p = refresh(ab)
+        val took = System.currentTimeMillis() - began
+        assertTrue("Antwort nach $took ms", took < 1500)
+        assertEquals("nicht schwarz: $events", 0, hold(p))
+        assertFalse("keine Werbung", p.segs.any { it.ad })
+    }
+
+    @Test
     fun archiveFarEnoughTakesOverAtOnce() {
         val tw = FakeTwitch().apply { archive = FakeArchive(lag = 0); head = 54 }
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events, config = withArchive)
         val seen = HashMap<Long, Pair<Long, Double>>()
         assertSmoothTime(refresh(ab), seen, "vorher")
@@ -1275,7 +1361,7 @@ class TwitchAdSkipTest {
     @Test
     fun fmp4ArchiveWithoutTimestampsGetsItsTimeFromTheLivePlaylist() {
         val tw = FakeTwitch().apply { archive = FakeArchive(); fmp4 = true; head = 53 }
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events, config = withArchive)
         val seen = HashMap<Long, Pair<Long, Double>>()
         assertSmoothTime(refresh(ab), seen, "vorher")
@@ -1305,7 +1391,7 @@ class TwitchAdSkipTest {
     @Test
     fun channelWithoutArchiveIsHeldBlackAndAskedOnce() {
         val tw = FakeTwitch().apply { archive = FakeArchive(none = true) }
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events, config = withArchive)
         refresh(ab)
         tw.ads += everyone
@@ -1322,7 +1408,7 @@ class TwitchAdSkipTest {
     @Test
     fun hiddenArchiveComesStraightFromTheCdn() {
         val tw = FakeTwitch().apply { archive = FakeArchive(lag = 0, hidden = true, cdnOffset = -1); head = 54 }
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events, config = withArchive)
         val seen = HashMap<Long, Pair<Long, Double>>()
         assertSmoothTime(refresh(ab), seen, "vorher")
@@ -1360,7 +1446,7 @@ class TwitchAdSkipTest {
             FakeArchive(lag = 0, ended = true) to "beendet",
         )) {
             val tw = FakeTwitch().apply { this.archive = archive }
-            val events = ArrayList<String>()
+            val events = CopyOnWriteArrayList<String>()
             val ab = player(tw, events, config = withArchive.copy(archiveMaxBehind = 30_000))
             refresh(ab)
             tw.ads += everyone
@@ -1375,7 +1461,7 @@ class TwitchAdSkipTest {
     @Test
     fun adFreeLiveSessionGoesBeforeTheArchive() {
         val tw = FakeTwitch().apply { archive = FakeArchive(lag = 0) }
-        val events = ArrayList<String>()
+        val events = CopyOnWriteArrayList<String>()
         val ab = player(tw, events, config = withArchive.copy(lqAdCooldown = 0))
         val seen = HashMap<Long, Pair<Long, Double>>()
         assertSmoothTime(refresh(ab), seen, "vorher")

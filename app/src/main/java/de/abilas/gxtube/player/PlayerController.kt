@@ -51,6 +51,7 @@ import de.abilas.gxtube.twitch.TwitchException
 import de.abilas.gxtube.twitch.AdFrameGuard
 import de.abilas.gxtube.twitch.ArchiveJump
 import de.abilas.gxtube.twitch.LiveSpeedControl
+import de.abilas.gxtube.twitch.StallWatch
 import de.abilas.gxtube.twitch.TwitchAdState
 import de.abilas.gxtube.twitch.TwitchPlayer
 import de.abilas.gxtube.twitch.TwitchWatchInfo
@@ -1047,8 +1048,11 @@ object PlayerController {
         // nach langer Pause (Adressen laufen nach Stunden ab) kam dann beim zweiten Mal nur noch der Fehler.
         // Jetzt einmal pro Minute, damit es keine Endlosschleife gibt
         val now = System.currentTimeMillis()
+        // Twitch live auch bei anderen Fehlern (Playlist bleibt stehen, Decoder): Neu laden half dort von Hand auch
+        val live = n.video.isTwitch && n.isLive && error.errorCode != PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+        if (live) TwitchPlayer.log("Player-Fehler ${error.errorCodeName}${http?.let { " (HTTP ${it.responseCode})" }.orEmpty()}")
         if ((retriedVideo != n.video.id || now - retriedAt > 60_000) &&
-            (http != null || error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)
+            (http != null || error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS || live)
         ) {
             retriedVideo = n.video.id
             retriedAt = now
@@ -1116,6 +1120,11 @@ object PlayerController {
             while (isActive) {
                 delay(500)
                 val n = _now.value ?: continue
+                if (n.video.isTwitch && n.isLive && !n.loading && n.error == null && !_remote.value) {
+                    watchTwitch(n)
+                } else {
+                    stalls.restart(SystemClock.elapsedRealtime())
+                }
                 if (n.segments.isNotEmpty() && player.isPlaying) applySponsor(n.segments)
                 if (++ticks % 10 == 0 && player.isPlaying) saveProgress()
                 // Kurz vor dem Ende: das nächste Video schon vorbereiten (startet dann ohne Wartezeit)
@@ -1123,6 +1132,26 @@ object PlayerController {
                     val left = player.duration - player.currentPosition
                     if (player.duration > 0 && left in 1..PREFETCH_BEFORE_END_MS) upcoming()?.let { prefetch(it) }
                 }
+            }
+        }
+    }
+
+    private val stalls = StallWatch()
+
+    /** Twitch live: dem Werbeblocker den Vorrat melden, Hänger ins Protokoll – und einen festhängenden Stream neu laden. */
+    private fun watchTwitch(n: NowPlaying) {
+        TwitchPlayer.ahead(player.totalBufferedDuration)
+        val waiting = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
+        when (val r = stalls.check(SystemClock.elapsedRealtime(), waiting, player.currentPosition, player.bufferedPosition)) {
+            null -> Unit
+            StallWatch.Result.Stalled -> {
+                TwitchPlayer.log("Player hängt: Stelle ${player.currentPosition / 100 / 10.0} s, Puffer ${player.totalBufferedDuration / 100 / 10.0} s, ${player.videoFormat?.height ?: "?"}p")
+                TwitchPlayer.onStalled()
+            }
+            is StallWatch.Result.Resumed -> TwitchPlayer.log("Player läuft wieder nach ${r.stillMs / 100 / 10.0} s")
+            is StallWatch.Result.Reload -> {
+                TwitchPlayer.log("Bild steht seit ${r.stillMs / 100 / 10.0} s: Stream neu geladen")
+                load(n.video, null, _mode.value == PlayerMode.SHORTS, n.queue)
             }
         }
     }
