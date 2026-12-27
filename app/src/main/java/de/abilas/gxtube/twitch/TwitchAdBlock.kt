@@ -2328,6 +2328,7 @@ class TwitchAdBlock(
         if (last.pdt != null) tl.lastEnd = max(tl.lastEnd, last.pdt + (last.dur * 1000).toLong())
         val header = if (strip) src.header.filterNot { isAdLine(it) } else src.header
         val text = verbatim ?: render(header, entries, if (cur.isNotEmpty() && !strip) src.tail else emptyList())
+        updateClock(tl)
         tl.texts[url] = text to now()
         return text
     }
@@ -2369,12 +2370,26 @@ class TwitchAdBlock(
         tl.switched = true
         if (last.pdt != null) tl.lastEnd = max(tl.lastEnd, last.pdt + (last.dur * 1000).toLong())
         tl.debt = 0 // nach dem Schwarz geht es ohnehin am Live-Ende weiter
+        updateClock(tl)
         tl.hist[url] = entries
         ctx.lagSince = 0
         val td = max(2, ceil(src.header.firstOrNull { it.startsWith("#EXT-X-TARGETDURATION:") }?.substringAfter(':')?.toDoubleOrNull() ?: 2.0).toInt())
         val text = render(listOf("#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:$td", "#EXT-X-MEDIA-SEQUENCE:"), entries, emptyList())
         tl.texts[url] = text to t
         return text
+    }
+
+    /**
+     * So viel geht die Zeit des Players der echten Sendezeit am Ende seiner Playlist vor (ms). Sie läuft lückenlos weiter,
+     * auch wenn die Aufzeichnung ihn zurückgeworfen hat – ExoPlayer hielte den Rückstand sonst für kleiner, als er ist, und
+     * holte ihn nicht auf. 0, solange Aufzeichnung oder Schwarz laufen: Dann gibt es noch nichts aufzuholen.
+     */
+    @Volatile
+    var clockAhead = 0L
+        private set
+
+    private fun updateClock(tl: Timeline) {
+        clockAhead = if (tl.source == "hold" || typeOf(tl.source) == "archive") 0 else tl.pdtShift
     }
 
     @Volatile private var holdBytes: ByteArray? = null

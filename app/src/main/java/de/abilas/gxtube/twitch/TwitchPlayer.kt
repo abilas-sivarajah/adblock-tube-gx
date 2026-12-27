@@ -8,6 +8,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.LivePlaybackSpeedControl
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistTracker
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistTracker
@@ -84,9 +85,42 @@ data class TwitchAdState(
         /** Die Aufzeichnung liefert nur alle 10 s nach */
         private const val RESERVE_ARCHIVE_MS = 14_000L
 
+        /** Dorthin springt er: so viel Stream bleibt als Vorrat */
+        const val JUMP_RESERVE_MS = 6_000L
+
         /** So weit hinter live (statt etwa 4 s) lohnt es sich, nach der Aufzeichnung vorzuspringen statt langsam aufzuholen */
         const val JUMP_MS = 14_000L
     }
+}
+
+/**
+ * Merkt sich, auf welchem Stream die Aufzeichnung lief – ist sie dort vorbei, lohnt ein Blick, ob der Player weit
+ * zurückliegt. Ob das Video live ist, steht beim Einschalten noch nicht fest: Mitten in der Werbung geöffnet, beginnt der
+ * Stream mit der Aufzeichnung, bevor seine Infos da sind.
+ */
+class ArchiveJump {
+    private var from: String? = null
+
+    /** Aufzeichnung an/aus auf dem Video [id]; true: gerade auf demselben Stream zu Ende gegangen. */
+    fun changed(on: Boolean, id: String?): Boolean {
+        if (on) from = id
+        if (on || from == null || from != id) return false
+        from = null
+        return true
+    }
+}
+
+/**
+ * ExoPlayers Aufhol-Regelung mit dem echten Rückstand: Sie misst ihn an der Uhrzeit der Playlist, und die geht nach der
+ * Aufzeichnung vor ([aheadMs], siehe [TwitchAdBlock.clockAhead]).
+ */
+@UnstableApi
+class LiveSpeedControl(private val base: LivePlaybackSpeedControl, private val aheadMs: () -> Long) : LivePlaybackSpeedControl by base {
+    override fun setTargetLiveOffsetOverrideUs(liveOffsetUs: Long) =
+        base.setTargetLiveOffsetOverrideUs(if (liveOffsetUs == C.TIME_UNSET) liveOffsetUs else liveOffsetUs + aheadMs() * 1000)
+
+    override fun getAdjustedPlaybackSpeed(liveOffsetUs: Long, bufferedDurationUs: Long): Float =
+        base.getAdjustedPlaybackSpeed(liveOffsetUs + aheadMs() * 1000, bufferedDurationUs)
 }
 
 /** Twitch-Wiedergabe für ExoPlayer: HLS über den Werbeblocker. */
@@ -164,6 +198,9 @@ object TwitchPlayer {
         val start = window.windowStartTimeMs
         return if (start == C.TIME_UNSET || start <= 0) null else start + player.currentPosition
     }
+
+    /** Siehe [TwitchAdBlock.clockAhead]. */
+    fun clockAhead(): Long = adBlock.clockAhead
 
     fun source(url: String, item: MediaItem): MediaSource {
         val upstream = DefaultHttpDataSource.Factory()

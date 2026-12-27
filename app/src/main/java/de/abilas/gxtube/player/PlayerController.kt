@@ -21,6 +21,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.PlayerMessage
@@ -47,6 +48,8 @@ import de.abilas.gxtube.data.bestUrl
 import de.abilas.gxtube.twitch.TwitchAccount
 import de.abilas.gxtube.twitch.TwitchApi
 import de.abilas.gxtube.twitch.TwitchException
+import de.abilas.gxtube.twitch.ArchiveJump
+import de.abilas.gxtube.twitch.LiveSpeedControl
 import de.abilas.gxtube.twitch.TwitchAdState
 import de.abilas.gxtube.twitch.TwitchPlayer
 import de.abilas.gxtube.twitch.TwitchWatchInfo
@@ -257,15 +260,16 @@ object PlayerController {
         // Mitten in der Werbung geöffnet: Der Stream begann mit der Aufzeichnung (10-s-Stücke) und bliebe danach lange
         // zurück – mit 1,04-facher Geschwindigkeit dauerte das Aufholen Minuten
         scope.launch {
-            var from: String? = null
+            val jump = ArchiveJump()
             TwitchPlayer.ads.map { it.archive }.distinctUntilChanged().collectLatest { on ->
-                val id = _now.value?.takeIf { it.isLive }?.video?.id
-                if (on) from = id
-                if (on || from == null || from != id) return@collectLatest
-                from = null
+                val id = _now.value?.video?.id
+                if (!jump.changed(on, id)) return@collectLatest
                 delay(3_000) // erst die Playlist der nächsten Quelle
+                val n = _now.value ?: return@collectLatest
                 val behind = player.duration - player.currentPosition
-                if (_now.value?.video?.id == id && player.duration != C.TIME_UNSET && behind > TwitchAdState.JUMP_MS) player.seekToDefaultPosition()
+                if (n.video.id == id && n.isLive && player.duration != C.TIME_UNSET && behind > TwitchAdState.JUMP_MS) {
+                    player.seekTo(player.duration - TwitchAdState.JUMP_RESERVE_MS)
+                }
             }
         }
     }
@@ -293,6 +297,11 @@ object PlayerController {
             }
         }.setEnableDecoderFallback(true)
         val p = ExoPlayer.Builder(app, renderers)
+            .setLivePlaybackSpeedControl(
+                LiveSpeedControl(DefaultLivePlaybackSpeedControl.Builder().build()) {
+                    if (_now.value?.video?.isTwitch == true) TwitchPlayer.clockAhead() else 0
+                },
+            )
             // Videoqualität: nach Leitung oder fest, Wechsel ohne Neuladen (siehe QualitySelection)
             .setTrackSelector(DefaultTrackSelector(app, QualitySelection.Factory()))
             .setAudioAttributes(
@@ -769,6 +778,8 @@ object PlayerController {
             }
             delay(timer.leftMs(sleepClock()))
             _sleep.value = SleepTimer()
+            val playing = if (_remote.value) Cast.state.value?.playWhenReady == true else player.playWhenReady && _now.value != null
+            if (!playing) return@launch
             if (_remote.value) Cast.pause() else player.pause()
             _messages.tryEmit("Schlaf-Timer: Wiedergabe angehalten")
         }

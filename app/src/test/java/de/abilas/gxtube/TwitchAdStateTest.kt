@@ -1,6 +1,11 @@
 package de.abilas.gxtube
 
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.exoplayer.LivePlaybackSpeedControl
 import de.abilas.gxtube.data.Settings
+import de.abilas.gxtube.twitch.ArchiveJump
+import de.abilas.gxtube.twitch.LiveSpeedControl
 import de.abilas.gxtube.twitch.TwitchAdBlock
 import de.abilas.gxtube.twitch.TwitchAdLog
 import de.abilas.gxtube.twitch.TwitchAdState
@@ -72,5 +77,41 @@ class TwitchAdStateTest {
         assertTrue(text, text.contains("httpproxy://…@px.example:80") && text.contains("Twitch: streamer"))
         assertFalse(text, text.contains("geheim"))
         TwitchAdLog.clear()
+    }
+
+    @Test
+    fun jumpsToLiveOnceAfterTheArchive() {
+        val jump = ArchiveJump()
+        assertFalse(jump.changed(false, null))
+        assertFalse(jump.changed(true, "twitch:a"))
+        assertTrue(jump.changed(false, "twitch:a"))
+        assertFalse("nur einmal", jump.changed(false, "twitch:a"))
+        // inzwischen ein anderer Stream: Er lief nie auf der Aufzeichnung
+        assertFalse(jump.changed(true, "twitch:a"))
+        assertFalse(jump.changed(false, "twitch:b"))
+    }
+
+    @Test
+    fun catchUpKnowsTheRealDistanceToLive() {
+        val got = ArrayList<Long>()
+        val base = object : LivePlaybackSpeedControl {
+            override fun setLiveConfiguration(liveConfiguration: MediaItem.LiveConfiguration) = Unit
+            override fun setTargetLiveOffsetOverrideUs(liveOffsetUs: Long) { got += liveOffsetUs }
+            override fun notifyRebuffer() = Unit
+            override fun getAdjustedPlaybackSpeed(liveOffsetUs: Long, bufferedDurationUs: Long): Float {
+                got += liveOffsetUs
+                return 1f
+            }
+            override fun getTargetLiveOffsetUs() = 4_000_000L
+        }
+        var ahead = 25_000L
+        val control = LiveSpeedControl(base) { ahead }
+        control.getAdjustedPlaybackSpeed(10_000_000, 0)
+        control.setTargetLiveOffsetOverrideUs(6_000_000)
+        control.setTargetLiveOffsetOverrideUs(C.TIME_UNSET) // "keine Vorgabe" bleibt, was es ist
+        ahead = 0
+        control.getAdjustedPlaybackSpeed(10_000_000, 0)
+        assertEquals(listOf(35_000_000L, 31_000_000L, C.TIME_UNSET, 10_000_000L), got)
+        assertEquals(4_000_000L, control.targetLiveOffsetUs)
     }
 }

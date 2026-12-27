@@ -1214,12 +1214,19 @@ class TwitchAdSkipTest {
             p = refresh(ab)
             assertSmoothTime(p, seen, "Aufzeichnung")
         }
+        assertEquals("während der Aufzeichnung wird nichts aufgeholt", 0L, ab.clockAhead)
         val seq = p.segs.last().seq
         tw.ads.clear()
         tw.head = 63
         p = refresh(ab)
         assertSmoothTime(p, seen, "zurück")
         assertEquals("gleich ans Live-Ende", "https://video-edge.example/native/62.ts", p.segs.firstOrNull { it.seq > seq && it.uri.contains("/native/") }?.uri)
+        // Die Uhr des Players lief über die Aufzeichnung hinweg weiter und geht der Sendezeit jetzt vor: So viel mehr als
+        // gedacht liegt er zurück – das muss die Aufhol-Regelung wissen
+        val live = p.segs.last { it.uri.contains("/native/") }
+        val real = T0 + live.uri.substringAfterLast('/').removeSuffix(".ts").toLong() * 2000
+        assertEquals(live.pdt!! - real, ab.clockAhead)
+        assertTrue("${ab.clockAhead}", ab.clockAhead > 10_000)
     }
 
     @Test
