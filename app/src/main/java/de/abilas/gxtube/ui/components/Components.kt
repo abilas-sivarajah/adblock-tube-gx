@@ -674,7 +674,15 @@ fun EmptyBox(
             .padding(horizontal = 32.dp, vertical = 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(icon, null, tint = Yt.colors.textSecondary, modifier = Modifier.size(96.dp))
+        Box(
+            Modifier
+                .size(112.dp)
+                .clip(CircleShape)
+                .background(Brush.verticalGradient(listOf(Yt.colors.chip, Yt.colors.card))),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, null, tint = Yt.colors.textSecondary, modifier = Modifier.size(52.dp))
+        }
         Spacer(Modifier.height(16.dp))
         Text(title, fontSize = 20.sp, fontWeight = FontWeight.Medium, color = Yt.colors.text, textAlign = TextAlign.Center)
         Spacer(Modifier.height(8.dp))

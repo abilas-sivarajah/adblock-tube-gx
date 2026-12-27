@@ -48,6 +48,14 @@ private val DarkPalette = YtPalette(
     isDark = true,
 )
 
+/** Echtes Schwarz: auf OLED-Displays bleiben die Pixel aus (spart Strom, kein Grauschleier im Dunkeln). */
+private val BlackPalette = DarkPalette.copy(
+    background = Color.Black,
+    chip = Color(0xFF1C1C1C),
+    divider = Color(0xFF2E2E2E),
+    card = Color(0xFF161616),
+)
+
 private val LightPalette = YtPalette(
     background = Color(0xFFFFFFFF),
     text = Color(0xFF0F0F0F),
@@ -83,14 +91,14 @@ val MetaStyle = TextStyle(fontSize = 12.sp, lineHeight = 16.sp)
 
 @Composable
 fun isDarkTheme(mode: String): Boolean = when (mode) {
-    "dark" -> true
+    "dark", "black" -> true
     "light" -> false
     else -> isSystemInDarkTheme()
 }
 
 @Composable
-fun GxTubeTheme(dark: Boolean, content: @Composable () -> Unit) {
-    val p = if (dark) DarkPalette else LightPalette
+fun GxTubeTheme(dark: Boolean, black: Boolean = false, content: @Composable () -> Unit) {
+    val p = if (!dark) LightPalette else if (black) BlackPalette else DarkPalette
     val scheme = if (dark) {
         darkColorScheme(
             primary = p.text,

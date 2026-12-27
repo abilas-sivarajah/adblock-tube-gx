@@ -190,6 +190,11 @@ object PlayerController {
     private val _speed = MutableStateFlow(1f)
     val speed: StateFlow<Float> = _speed.asStateFlow()
 
+    private val _sleep = MutableStateFlow(SleepTimer())
+    /** Schlaf-Timer (Zahnrad-Menü) */
+    val sleep: StateFlow<SleepTimer> = _sleep.asStateFlow()
+    private var sleepJob: Job? = null
+
     private val skippedSegments = mutableSetOf<String>()
     /** Letzter automatischer Neuversuch (Video-ID und Zeitpunkt) – höchstens einer pro Minute und Video. */
     private var retriedVideo: String? = null
@@ -745,6 +750,38 @@ object PlayerController {
         player.setPlaybackSpeed(value)
     }
 
+    /** Uhr des Schlaf-Timers: läuft auch weiter, wenn die Uhrzeit umgestellt wird. */
+    fun sleepClock(): Long = SystemClock.elapsedRealtime()
+
+    /** Schlaf-Timer: in [minutes] Minuten anhalten (0 = aus). Gilt auch, wenn das Video auf dem PC läuft. */
+    fun startSleepTimer(minutes: Int) {
+        sleepJob?.cancel()
+        if (minutes <= 0) {
+            _sleep.value = SleepTimer()
+            return
+        }
+        val timer = SleepTimer.minutes(minutes, sleepClock())
+        _sleep.value = timer
+        sleepJob = scope.launch {
+            timer.untilWarning(sleepClock())?.let {
+                delay(it)
+                _actions.tryEmit(ActionMessage("Schlaf-Timer: noch 1 Minute", "+15 Min.") { startSleepTimer(15) })
+            }
+            delay(timer.leftMs(sleepClock()))
+            _sleep.value = SleepTimer()
+            if (_remote.value) Cast.pause() else player.pause()
+            _messages.tryEmit("Schlaf-Timer: Wiedergabe angehalten")
+        }
+    }
+
+    /** Schlaf-Timer: nach dem laufenden Video ist Schluss. */
+    fun sleepAtEnd() {
+        sleepJob?.cancel()
+        // In der Endlosschleife gäbe es kein Ende
+        player.repeatMode = Player.REPEAT_MODE_OFF
+        _sleep.value = SleepTimer(atEnd = true)
+    }
+
     /** Gedrückt halten: kurz schneller (z. B. 2×), ohne die gewählte Geschwindigkeit zu ändern. null = wieder normal. */
     fun boostSpeed(value: Float?) {
         if (_remote.value) return
@@ -964,6 +1001,11 @@ object PlayerController {
         saveProgress()
         if (_mode.value != PlayerMode.WATCH) return
         val n = _now.value ?: return
+        if (_sleep.value.atEnd) {
+            _sleep.value = SleepTimer()
+            _messages.tryEmit("Schlaf-Timer: kein weiteres Video")
+            return
+        }
         when {
             hasNext -> load(n.queue[n.queueIndex + 1], null, false, n.queue)
             Library.settings.autoplay -> nextRelated()?.let { load(it, null, false, emptyList()) }

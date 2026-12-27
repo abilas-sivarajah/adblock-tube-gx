@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.outlined.Audiotrack
+import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material.icons.outlined.BrightnessMedium
 import androidx.compose.material.icons.outlined.ClosedCaptionOff
 import androidx.compose.material.icons.outlined.Flag
@@ -106,6 +107,7 @@ import de.abilas.gxtube.data.SponsorBlock
 import de.abilas.gxtube.data.YouTubeRepo
 import de.abilas.gxtube.player.NowPlaying
 import de.abilas.gxtube.player.PlayerController
+import de.abilas.gxtube.player.SleepTimer
 import de.abilas.gxtube.player.StreamResolver
 import de.abilas.gxtube.ui.LocalNav
 import de.abilas.gxtube.ui.cast.CastButton
@@ -929,6 +931,7 @@ fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
     val remote by PlayerController.remote.collectAsStateWithLifecycle()
     val remoteState by Cast.state.collectAsStateWithLifecycle()
     val speed = if (remote) remoteState?.speed ?: 1f else localSpeed
+    val sleep by PlayerController.sleep.collectAsStateWithLifecycle()
     var loop by remember { mutableStateOf(PlayerController.player.repeatMode == Player.REPEAT_MODE_ONE) }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = Yt.colors.card) {
         when (page) {
@@ -990,6 +993,29 @@ fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
                     }
                 }
             }
+            "sleep" -> LazyColumn(Modifier.padding(bottom = 24.dp)) {
+                item {
+                    SheetRow(icon = if (!sleep.active) Icons.Filled.Check else null, text = "Aus") {
+                        PlayerController.startSleepTimer(0)
+                        onDismiss()
+                    }
+                }
+                // Am PC bestimmt der PC, was nach dem Video kommt
+                if (!remote && !now.isLive) {
+                    item {
+                        SheetRow(icon = if (sleep.atEnd) Icons.Filled.Check else null, text = "Am Ende des Videos") {
+                            PlayerController.sleepAtEnd()
+                            onDismiss()
+                        }
+                    }
+                }
+                items(SleepTimer.MINUTES) { m ->
+                    SheetRow(icon = null, text = "$m Minuten") {
+                        PlayerController.startSleepTimer(m)
+                        onDismiss()
+                    }
+                }
+            }
             // SponsorBlock: alle Abschnitte mit ihrer Farbe auf der Zeitleiste – antippen springt hin
             "sponsor" -> LazyColumn(Modifier.padding(bottom = 24.dp)) {
                 items(now.segments) { s ->
@@ -1031,6 +1057,7 @@ fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
                 SheetRow(Icons.Outlined.Speed, "Wiedergabegeschwindigkeit", detail = if (speed == 1f) "Normal" else "${speed}×".replace('.', ',')) {
                     page = "speed"
                 }
+                SheetRow(Icons.Outlined.Bedtime, "Schlaf-Timer", detail = sleep.label(PlayerController.sleepClock())) { page = "sleep" }
                 val autoplay = remoteState?.autoplay ?: true
                 SheetRow(Icons.Outlined.Loop, "Autoplay am PC", detail = if (autoplay) "An" else "Aus") {
                     Cast.setAutoplay(!autoplay)
@@ -1062,6 +1089,7 @@ fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
                 SheetRow(Icons.Outlined.Speed, "Wiedergabegeschwindigkeit", detail = if (speed == 1f) "Normal" else "${speed}×".replace('.', ',')) {
                     page = "speed"
                 }
+                SheetRow(Icons.Outlined.Bedtime, "Schlaf-Timer", detail = sleep.label(PlayerController.sleepClock())) { page = "sleep" }
                 SheetRow(Icons.Outlined.Loop, "Video wiederholen", detail = if (loop) "An" else "Aus") {
                     loop = !loop
                     PlayerController.player.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF

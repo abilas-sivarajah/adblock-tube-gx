@@ -61,7 +61,7 @@ private val countries = linkedMapOf(
     "NL" to "Niederlande", "PL" to "Polen", "TR" to "Türkei", "IN" to "Indien", "LK" to "Sri Lanka",
 )
 private val languages = linkedMapOf("de" to "Deutsch", "en" to "English", "ta" to "தமிழ் (Tamil)", "tr" to "Türkçe")
-private val themes = linkedMapOf("system" to "Wie das System", "dark" to "Dunkel", "light" to "Hell")
+private val themes = linkedMapOf("system" to "Wie das System", "dark" to "Dunkel", "black" to "Schwarz (OLED)", "light" to "Hell")
 private val twitchLanguages = linkedMapOf("de" to "Auf Deutsch", "en" to "Auf Englisch", "" to "Alle Sprachen")
 
 private val proxyModes = linkedMapOf("fallback" to "Als Notlösung", "always" to "Immer", "off" to "Aus")
