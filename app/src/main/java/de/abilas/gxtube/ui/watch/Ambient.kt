@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.media3.ui.PlayerView
+import de.abilas.gxtube.player.PlayerController
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.lang.ref.WeakReference
@@ -99,7 +100,8 @@ fun AmbientGlow(modifier: Modifier = Modifier, strength: Float = 0.8f) {
 
     LaunchedEffect(Unit) {
         while (true) {
-            if (ps.isPlaying || current == null) {
+            // Unter verdeckter Werbung (Twitch) auch ihre Farben nicht zeigen
+            if ((ps.isPlaying || current == null) && PlayerController.twitchCover.value == null) {
                 AmbientFrames.grab()?.let { b ->
                     previous = current
                     current = b.asImageBitmap()

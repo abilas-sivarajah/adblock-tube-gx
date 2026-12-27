@@ -4,6 +4,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.LivePlaybackSpeedControl
 import de.abilas.gxtube.data.Settings
+import de.abilas.gxtube.twitch.AdFrameGuard
 import de.abilas.gxtube.twitch.ArchiveJump
 import de.abilas.gxtube.twitch.LiveSpeedControl
 import de.abilas.gxtube.twitch.TwitchAdBlock
@@ -28,6 +29,38 @@ class TwitchAdStateTest {
         assertEquals("schon vorbei", null, s.skipBlack(110_050, 120_000))
         val ad = TwitchAdState().let { it.copy(covers = it.withCover(100_000, 110_000, false)) }
         assertEquals("verdeckte Werbung wird nicht übersprungen", null, ad.skipBlack(102_000, 130_000))
+    }
+
+    /** Am Ende der Werbung wechselt das Videoformat: Die Uhr läuft weiter, das letzte Werbebild steht noch. */
+    @Test
+    fun coveredUntilTheLastAdFrameIsGone() {
+        val s = TwitchAdState().let { it.copy(covers = it.withCover(100_000, 110_000, false)) }
+        val g = AdFrameGuard()
+        assertEquals("vor der Werbung", null, g.cover(s, 99_000, 98_980, 0))
+        assertFalse(g.cover(s, 109_000, 108_980, 10_000)!!.hold)
+        assertEquals("die Uhr ist vorbei, das Bild nicht", null, s.coverAt(110_400))
+        assertFalse(g.cover(s, 110_400, 109_960, 11_400)!!.hold)
+        assertFalse(g.cover(s, 111_000, 109_960, 12_000)!!.hold)
+        assertEquals("neues Bild", null, g.cover(s, 111_100, 111_080, 12_100))
+        assertEquals("und danach nie wieder", null, g.cover(s, 111_200, 109_960, 12_200))
+    }
+
+    @Test
+    fun theLastAdFrameDoesNotKeepThePlayerBlackForever() {
+        val s = TwitchAdState().let { it.copy(covers = it.withCover(100_000, 110_000, false)) }
+        val g = AdFrameGuard()
+        g.cover(s, 110_200, 109_960, 0)
+        assertFalse(g.cover(s, 112_000, 109_960, 1_800)!!.hold)
+        assertEquals("App im Hintergrund: es kommen keine Bilder mehr", null, g.cover(s, 113_300, 109_960, AdFrameGuard.MAX_WAIT_MS))
+        // kein Bild bekannt oder neuer Stream: nichts mehr zu verdecken
+        g.cover(s, 110_200, null, 20_000)
+        assertEquals(null, g.cover(s, 110_400, null, 20_200))
+        g.cover(s, 110_200, 109_960, 30_000)
+        assertEquals(null, g.cover(TwitchAdState(), 110_400, 109_960, 30_200))
+        // Das schwarze Ersatzbild ist keine Werbung
+        val black = TwitchAdState().let { it.copy(covers = it.withCover(100_000, 110_000, true)) }
+        g.cover(black, 109_900, 109_880, 40_000)
+        assertEquals(null, g.cover(black, 110_400, 109_960, 40_500))
     }
 
     @Test

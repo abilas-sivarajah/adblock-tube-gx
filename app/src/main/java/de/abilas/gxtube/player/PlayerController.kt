@@ -48,6 +48,7 @@ import de.abilas.gxtube.data.bestUrl
 import de.abilas.gxtube.twitch.TwitchAccount
 import de.abilas.gxtube.twitch.TwitchApi
 import de.abilas.gxtube.twitch.TwitchException
+import de.abilas.gxtube.twitch.AdFrameGuard
 import de.abilas.gxtube.twitch.ArchiveJump
 import de.abilas.gxtube.twitch.LiveSpeedControl
 import de.abilas.gxtube.twitch.TwitchAdState
@@ -241,16 +242,20 @@ object PlayerController {
         // Twitch-Werbung, die nicht ersetzt werden kann, läuft stumm und verdeckt darunter – genau so lange, wie der Player
         // sie zeigt: Er hängt der Playlist ein paar Sekunden hinterher
         scope.launch {
+            val guard = AdFrameGuard()
             TwitchPlayer.ads.collectLatest { a ->
                 while (_now.value?.video?.isTwitch == true && !_remote.value) {
                     val clock = TwitchPlayer.clock(player)
-                    val cover = a.coverAt(clock)
+                    // Der Ton folgt der Uhr, das Bild kann ihr hinterherhängen
+                    muteTwitchAd(a.coverAt(clock)?.hold == false)
+                    val cover = guard.cover(a, clock, TwitchPlayer.frameClock(player), SystemClock.elapsedRealtime())
+                    // Ein Bild wird bis zu 50 ms vorher gemeldet – erst danach ist das der Werbung wirklich weg
+                    if (cover == null && _twitchCover.value?.hold == false) delay(60)
                     _twitchCover.value = cover
-                    muteTwitchAd(cover != null && !cover.hold)
                     a.skipBlack(clock, (clock ?: 0) + player.totalBufferedDuration)?.let { to ->
                         player.seekTo(player.currentPosition + to - clock!! + 50)
                     }
-                    if (!a.pending(clock)) return@collectLatest
+                    if (cover == null && !a.pending(clock)) return@collectLatest
                     delay(if (player.isPlaying) 100 else 400)
                 }
                 _twitchCover.value = null
@@ -319,6 +324,8 @@ object PlayerController {
         // Die Qualität bestimmen Einstellungen und Auswahl im Player, nicht die Bildschirmgröße (sonst gäbe es
         // auf einem Full-HD-Handy nie 1440p, auch wenn man sie ausdrücklich wählt)
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().clearViewportSizeConstraints().build()
+        // Welches Bild wirklich zu sehen ist: Twitch-Werbung bleibt verdeckt, bis ihr letztes weg ist
+        p.setVideoFrameMetadataListener { ptsUs, _, _, _ -> TwitchPlayer.framePtsUs = ptsUs }
         p.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) onEnded()

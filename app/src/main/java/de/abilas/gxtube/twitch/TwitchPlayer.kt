@@ -63,6 +63,10 @@ data class TwitchAdState(
         return if (clock >= covers.last().until) now else null
     }
 
+    /** Gehört das Bild mit der Uhrzeit [frame] noch zur Strecke [ad]? (Nach einem neuen Stream gibt es sie nicht mehr.) */
+    fun shows(ad: Cover, frame: Long): Boolean =
+        covers.any { it.from == ad.from && !it.hold && frame >= it.from - COVER_MARGIN && frame < it.until + COVER_MARGIN }
+
     /** Steht noch etwas bevor, das verdeckt werden muss? */
     fun pending(clock: Long?): Boolean = masked || (clock != null && covers.any { clock < it.until + COVER_MARGIN })
 
@@ -90,6 +94,33 @@ data class TwitchAdState(
 
         /** So weit hinter live (statt etwa 4 s) lohnt es sich, nach der Aufzeichnung vorzuspringen statt langsam aufzuholen */
         const val JUMP_MS = 14_000L
+    }
+}
+
+/**
+ * Was verdeckt werden muss – nach der Uhr **und** nach dem Bild, das wirklich zu sehen ist: Wechselt am Ende der Werbung das
+ * Videoformat (oder kommt der Decoder nicht nach), bleibt ihr letztes Bild stehen, während die Uhr schon weiterläuft.
+ */
+class AdFrameGuard {
+    private var last: TwitchAdState.Cover? = null
+    private var lastAt = 0L
+
+    /** [frame]: Uhrzeit des Streams, zu der das zuletzt gezeigte Bild gehört (null: unbekannt) · [now]: laufende Zeit in ms */
+    fun cover(ads: TwitchAdState, clock: Long?, frame: Long?, now: Long): TwitchAdState.Cover? {
+        ads.coverAt(clock)?.let {
+            last = it.takeUnless { c -> c.hold }
+            lastAt = now
+            return it
+        }
+        val ad = last ?: return null
+        // Ohne neue Bilder (App im Hintergrund, nur Ton) bliebe es sonst für immer schwarz
+        if (frame != null && now - lastAt < MAX_WAIT_MS && ads.shows(ad, frame)) return ad
+        last = null
+        return null
+    }
+
+    companion object {
+        const val MAX_WAIT_MS = 3_000L
     }
 }
 
@@ -163,6 +194,7 @@ object TwitchPlayer {
     /** Neuer Stream: Zähler und Einblendung zurücksetzen. */
     fun reset() {
         _ads.value = TwitchAdState()
+        framePtsUs = C.TIME_UNSET
     }
 
     /**
@@ -197,6 +229,20 @@ object TwitchPlayer {
         t.getWindow(player.currentMediaItemIndex, window)
         val start = window.windowStartTimeMs
         return if (start == C.TIME_UNSET || start <= 0) null else start + player.currentPosition
+    }
+
+    /** Zeitstempel des zuletzt gezeigten Videobildes (ab Anfang der Quelle, in µs) – gemeldet vom Wiedergabe-Thread. */
+    @Volatile
+    var framePtsUs: Long = C.TIME_UNSET
+
+    /** Uhrzeit des Streams, zu der das zuletzt gezeigte Videobild gehört, oder null. Nur im Haupt-Thread. */
+    fun frameClock(player: Player): Long? {
+        val pts = framePtsUs
+        val t = player.currentTimeline
+        if (pts == C.TIME_UNSET || t.isEmpty) return null
+        t.getWindow(player.currentMediaItemIndex, window)
+        val start = window.windowStartTimeMs
+        return if (start == C.TIME_UNSET || start <= 0) null else start + (pts - window.positionInFirstPeriodUs) / 1000
     }
 
     /** Siehe [TwitchAdBlock.clockAhead]. */
