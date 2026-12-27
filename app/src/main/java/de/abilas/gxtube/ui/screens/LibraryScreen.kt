@@ -141,7 +141,7 @@ fun LibraryScreen(kind: String) {
         }
         LazyColumn(contentPadding = PaddingValues(bottom = 80.dp)) {
             // Erst ab ein paar Einträgen lohnt das Suchfeld
-            if (videos.size > 5) {
+            if (videos.size > 5 || query.isNotEmpty()) {
                 item(key = "suche") {
                     ListSearchField(query, if (kind == "history") "Im Verlauf suchen" else "In der Liste suchen") { query = it }
                 }
