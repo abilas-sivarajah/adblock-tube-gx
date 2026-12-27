@@ -284,6 +284,8 @@ object PlayerFallback {
                 p["contentPlaybackContext"] = JsonObject().also {
                     it["html5Preference"] = "HTML5_PREF_WANTS"
                     it["signatureTimestamp"] = sts
+                    // Keine Werbung einplanen – sonst sperrt YouTube die Adressen etwa so lange, wie sie gedauert hätte
+                    it["isInlinePlaybackNoAd"] = true
                 }
             }
         }

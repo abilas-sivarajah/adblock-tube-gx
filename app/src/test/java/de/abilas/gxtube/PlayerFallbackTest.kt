@@ -117,6 +117,7 @@ class PlayerFallbackTest {
         // Mit Konto zählt das Konto, nicht die Besucher-ID der Sitzung ohne Anmeldung
         assertNull(client.getString("visitorData"))
         assertEquals(20795001, body.getObject("playbackContext").getObject("contentPlaybackContext").getInt("signatureTimestamp"))
+        assertTrue(body.getObject("playbackContext").getObject("contentPlaybackContext").getBoolean("isInlinePlaybackNoAd"))
         assertEquals("abcdefghijklmnop", body.getString("cpn"))
         val headers = PlayerFallback.headers(PlayerFallback.TV, null)
         assertEquals(listOf("7"), headers["X-YouTube-Client-Name"])
