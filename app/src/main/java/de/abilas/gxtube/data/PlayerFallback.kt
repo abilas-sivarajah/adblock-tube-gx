@@ -284,6 +284,9 @@ object PlayerFallback {
                 p["contentPlaybackContext"] = JsonObject().also {
                     it["html5Preference"] = "HTML5_PREF_WANTS"
                     it["signatureTimestamp"] = sts
+                    // Soll die Sperre vor dem Start vermeiden (so lange, wie die Werbung gedauert hätte; https://iter.ca/post/yt-adblock/).
+                    // Selbst nicht nachgemessen: Die Antwort nennt auch damit noch Werbeplätze
+                    it["isInlinePlaybackNoAd"] = true
                 }
             }
         }

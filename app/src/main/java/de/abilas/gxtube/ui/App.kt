@@ -122,7 +122,7 @@ fun AppRoot(inPip: Boolean) {
             .associate { it.video.id to (it.positionMs.toFloat() / it.durationMs) }
     }
 
-    GxTubeTheme(dark = dark) {
+    GxTubeTheme(dark = dark, black = lib.settings.theme == "black") {
         val navController = rememberNavController()
         val nav = remember(navController) { AppNav(navController) }
         val backStack by navController.currentBackStackEntryAsState()

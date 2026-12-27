@@ -41,7 +41,10 @@ data class HistoryEntry(
     val watchedAt: Long,
     val positionMs: Long = 0,
     val durationMs: Long = 0,
-)
+) {
+    /** (Fast) bis zum Ende gesehen */
+    val finished: Boolean get() = durationMs > 0 && positionMs >= durationMs * 9 / 10
+}
 
 object Quality {
     val choices = listOf(2160, 1440, 1080, 720, 480, 360, 240, 144)
@@ -84,6 +87,8 @@ data class Settings(
     val twitchChatTimestamps: Boolean = false,
     /** Twitch-Werbung zuerst als gesehen melden (Ad-Spoofing), sonst übernehmen allein die Ersatz-Sitzungen */
     val twitchAdSpoofing: Boolean = true,
+    /** Twitch zeigt überall Werbung: den Stream so lange aus seiner laufenden Aufzeichnung zeigen statt schwarz */
+    val twitchArchive: Boolean = true,
     /** Playlist-Proxy gegen Werbung: "off", "fallback" (nur wenn keine eigene Sitzung werbefrei ist) oder "always" */
     val twitchProxyMode: String = "fallback",
     /** Eigene Proxy-Adressen (mehrere mit Leerzeichen): https://… oder httpproxy://[user:pass@]host:port; leer = luminous.dev */
@@ -255,6 +260,12 @@ object Library {
     // ---------------------------------------------------------------- Listen
 
     fun isInWatchLater(data: LibraryData, id: String) = data.watchLater.any { it.id == id }
+
+    /** Gesehene Videos aus der Liste auf diesem Handy nehmen (die Liste im Konto bleibt, wie sie ist). */
+    fun removeWatchedFromLater() = update { d ->
+        val seen = d.history.filter { it.finished }.map { it.video.id }.toSet()
+        d.copy(watchLater = d.watchLater.filterNot { it.id in seen })
+    }
 
     fun toggleWatchLater(video: VideoItem) {
         val add = !isInWatchLater(_data.value, video.id)

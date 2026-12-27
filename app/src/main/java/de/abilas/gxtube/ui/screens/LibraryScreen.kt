@@ -1,6 +1,21 @@
 package de.abilas.gxtube.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -88,16 +103,24 @@ fun LibraryScreen(kind: String) {
         "liked" -> "Videos mit \"Mag ich\""
         else -> "Verlauf"
     }
+    var query by rememberSaveable { mutableStateOf("") }
     val videos = when (kind) {
         "later" -> lib.watchLater
         "liked" -> lib.liked
         else -> lib.history.map { it.video }
     }.filterShorts(lib.settings.shortsEnabled)
+    val shown = videos.matching(query)
 
     Column(Modifier.fillMaxSize()) {
         BackTopBar(title) {
             if (kind == "history" && videos.isNotEmpty()) {
                 TextButton(onClick = { confirmClear = true }) { Text("Löschen", color = Yt.colors.text) }
+            }
+            if (kind == "later") {
+                val seen = remember(lib.history) { lib.history.filter { it.finished }.map { it.video.id }.toSet() }
+                if (videos.any { it.id in seen }) {
+                    TextButton(onClick = { Library.removeWatchedFromLater() }) { Text("Gesehene entfernen", color = Yt.colors.text) }
+                }
             }
         }
         if (account != null) SourceChips(fromAccount = false) { fromAccount = it }
@@ -119,7 +142,16 @@ fun LibraryScreen(kind: String) {
             return@Column
         }
         LazyColumn(contentPadding = PaddingValues(bottom = 80.dp)) {
-            if (kind != "history") {
+            // Erst ab ein paar Einträgen lohnt das Suchfeld
+            if (videos.size > 5 || query.isNotEmpty()) {
+                item(key = "suche") {
+                    ListSearchField(query, if (kind == "history") "Im Verlauf suchen" else "In der Liste suchen") { query = it }
+                }
+            }
+            if (shown.isEmpty()) {
+                item(key = "nichts") { ErrorBox("Nichts zu „${query.trim()}“ gefunden.", null) }
+            }
+            if (kind != "history" && query.isBlank()) {
                 item {
                     Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text("${videos.size} Videos", color = Yt.colors.textSecondary, modifier = Modifier.weight(1f))
@@ -127,7 +159,7 @@ fun LibraryScreen(kind: String) {
                     }
                 }
             }
-            itemsIndexed(videos, key = { _, v -> v.id }) { index, v ->
+            itemsIndexed(shown, key = { _, v -> v.id }) { index, v ->
                 val remove = MenuAction(
                     when (kind) {
                         "later" -> "Aus \"Später ansehen\" entfernen"
@@ -146,7 +178,7 @@ fun LibraryScreen(kind: String) {
                     v,
                     onClick = { if (kind == "history") nav.openVideo(v) else PlayerController.play(v, videos) },
                     extraMenu = listOf(remove),
-                    index = if (kind == "history") null else index + 1,
+                    index = if (kind == "history" || query.isNotBlank()) null else index + 1,
                 )
             }
         }
@@ -165,6 +197,46 @@ fun LibraryScreen(kind: String) {
             },
             dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Abbrechen") } },
         )
+    }
+}
+
+/** Videos, in deren Titel oder Kanalnamen alle Wörter von [query] vorkommen. */
+internal fun List<VideoItem>.matching(query: String): List<VideoItem> {
+    val words = query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (words.isEmpty()) return this
+    return filter { v -> "${v.title} ${v.channelName}".lowercase().let { text -> words.all { it in text } } }
+}
+
+@Composable
+private fun ListSearchField(value: String, hint: String, onChange: (String) -> Unit) {
+    Row(
+        Modifier
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(Yt.colors.chip)
+            .padding(start = 14.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Outlined.Search, null, tint = Yt.colors.textSecondary, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(10.dp))
+        Box(Modifier.weight(1f).heightIn(min = 40.dp), contentAlignment = Alignment.CenterStart) {
+            if (value.isEmpty()) Text(hint, color = Yt.colors.textSecondary, fontSize = 15.sp)
+            BasicTextField(
+                value,
+                onChange,
+                singleLine = true,
+                textStyle = TextStyle(color = Yt.colors.text, fontSize = 15.sp),
+                cursorBrush = SolidColor(Yt.colors.text),
+                // Der graue Hinweis verschwindet beim Tippen – TalkBack braucht den Namen des Feldes trotzdem
+                modifier = Modifier.fillMaxWidth().semantics { contentDescription = hint },
+            )
+        }
+        if (value.isNotEmpty()) {
+            IconButton(onClick = { onChange("") }, modifier = Modifier.size(40.dp)) {
+                Icon(Icons.Filled.Close, "Leeren", tint = Yt.colors.textSecondary, modifier = Modifier.size(18.dp))
+            }
+        }
     }
 }
 

@@ -21,6 +21,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.PlayerMessage
@@ -47,6 +48,10 @@ import de.abilas.gxtube.data.bestUrl
 import de.abilas.gxtube.twitch.TwitchAccount
 import de.abilas.gxtube.twitch.TwitchApi
 import de.abilas.gxtube.twitch.TwitchException
+import de.abilas.gxtube.twitch.AdFrameGuard
+import de.abilas.gxtube.twitch.ArchiveJump
+import de.abilas.gxtube.twitch.LiveSpeedControl
+import de.abilas.gxtube.twitch.TwitchAdState
 import de.abilas.gxtube.twitch.TwitchPlayer
 import de.abilas.gxtube.twitch.TwitchWatchInfo
 import kotlinx.coroutines.async
@@ -64,6 +69,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
@@ -188,6 +194,11 @@ object PlayerController {
     private val _speed = MutableStateFlow(1f)
     val speed: StateFlow<Float> = _speed.asStateFlow()
 
+    private val _sleep = MutableStateFlow(SleepTimer())
+    /** Schlaf-Timer (Zahnrad-Menü) */
+    val sleep: StateFlow<SleepTimer> = _sleep.asStateFlow()
+    private var sleepJob: Job? = null
+
     private val skippedSegments = mutableSetOf<String>()
     /** Letzter automatischer Neuversuch (Video-ID und Zeitpunkt) – höchstens einer pro Minute und Video. */
     private var retriedVideo: String? = null
@@ -203,6 +214,10 @@ object PlayerController {
     private val prefetched = LinkedHashMap<String, Prefetch>()
 
     val player: ExoPlayer by lazy { createPlayer() }
+
+    private val _twitchCover = MutableStateFlow<TwitchAdState.Cover?>(null)
+    /** Twitch: Der Player zeigt gerade Werbung (verdeckt, stumm) oder das schwarze Ersatzbild. */
+    val twitchCover: StateFlow<TwitchAdState.Cover?> = _twitchCover.asStateFlow()
 
     private val _remote = MutableStateFlow(false)
     /** Das Video läuft gerade auf dem PC (GX Tube Desktop), nicht auf dem Handy. */
@@ -224,12 +239,52 @@ object PlayerController {
                 if (loggedIn && _now.value?.error == YouTubeRepo.BOT_BLOCK_TEXT) retry()
             }
         }
-        // Twitch-Werbung, die nicht durch Schwarzbild ersetzt werden kann, läuft stumm darunter
+        // Twitch-Werbung, die nicht ersetzt werden kann, läuft stumm und verdeckt darunter – genau so lange, wie der Player
+        // sie zeigt: Er hängt der Playlist ein paar Sekunden hinterher
         scope.launch {
-            TwitchPlayer.ads.collect { a ->
-                if (_now.value?.video?.isTwitch == true && !_remote.value) player.volume = if (a.masked && !a.hold) 0f else 1f
+            val guard = AdFrameGuard()
+            TwitchPlayer.ads.collectLatest { a ->
+                while (_now.value?.video?.isTwitch == true && !_remote.value) {
+                    val clock = TwitchPlayer.clock(player)
+                    // Der Ton folgt der Uhr, das Bild kann ihr hinterherhängen
+                    muteTwitchAd(a.coverAt(clock)?.hold == false)
+                    val cover = guard.cover(a, clock, TwitchPlayer.frameClock(player), SystemClock.elapsedRealtime())
+                    // Ein Bild wird bis zu 50 ms vorher gemeldet – erst danach ist das der Werbung wirklich weg
+                    if (cover == null && _twitchCover.value?.hold == false) delay(60)
+                    _twitchCover.value = cover
+                    a.skipBlack(clock, (clock ?: 0) + player.totalBufferedDuration)?.let { to ->
+                        player.seekTo(player.currentPosition + to - clock!! + 50)
+                    }
+                    if (cover == null && !a.pending(clock)) return@collectLatest
+                    delay(if (player.isPlaying) 100 else 400)
+                }
+                _twitchCover.value = null
+                muteTwitchAd(false)
             }
         }
+        // Mitten in der Werbung geöffnet: Der Stream begann mit der Aufzeichnung (10-s-Stücke) und bliebe danach lange
+        // zurück – mit 1,04-facher Geschwindigkeit dauerte das Aufholen Minuten
+        scope.launch {
+            val jump = ArchiveJump()
+            TwitchPlayer.ads.map { it.archive }.distinctUntilChanged().collectLatest { on ->
+                val id = _now.value?.video?.id
+                if (!jump.changed(on, id)) return@collectLatest
+                delay(3_000) // erst die Playlist der nächsten Quelle
+                val n = _now.value ?: return@collectLatest
+                val behind = player.duration - player.currentPosition
+                if (n.video.id == id && n.isLive && player.duration != C.TIME_UNSET && behind > TwitchAdState.JUMP_MS) {
+                    player.seekTo(player.duration - TwitchAdState.JUMP_RESERVE_MS)
+                }
+            }
+        }
+    }
+
+    private var mutedByTwitchAd = false
+
+    private fun muteTwitchAd(mute: Boolean) {
+        if (mutedByTwitchAd == mute) return
+        mutedByTwitchAd = mute
+        player.volume = if (mute) 0f else 1f
     }
 
     private fun createPlayer(): ExoPlayer {
@@ -247,6 +302,11 @@ object PlayerController {
             }
         }.setEnableDecoderFallback(true)
         val p = ExoPlayer.Builder(app, renderers)
+            .setLivePlaybackSpeedControl(
+                LiveSpeedControl(DefaultLivePlaybackSpeedControl.Builder().build()) {
+                    if (_now.value?.video?.isTwitch == true) TwitchPlayer.clockAhead() else 0
+                },
+            )
             // Videoqualität: nach Leitung oder fest, Wechsel ohne Neuladen (siehe QualitySelection)
             .setTrackSelector(DefaultTrackSelector(app, QualitySelection.Factory()))
             .setAudioAttributes(
@@ -264,6 +324,8 @@ object PlayerController {
         // Die Qualität bestimmen Einstellungen und Auswahl im Player, nicht die Bildschirmgröße (sonst gäbe es
         // auf einem Full-HD-Handy nie 1440p, auch wenn man sie ausdrücklich wählt)
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().clearViewportSizeConstraints().build()
+        // Welches Bild wirklich zu sehen ist: Twitch-Werbung bleibt verdeckt, bis ihr letztes weg ist
+        p.setVideoFrameMetadataListener { ptsUs, _, _, _ -> TwitchPlayer.framePtsUs = ptsUs }
         p.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) onEnded()
@@ -704,6 +766,40 @@ object PlayerController {
         player.setPlaybackSpeed(value)
     }
 
+    /** Uhr des Schlaf-Timers: läuft auch weiter, wenn die Uhrzeit umgestellt wird. */
+    fun sleepClock(): Long = SystemClock.elapsedRealtime()
+
+    /** Schlaf-Timer: in [minutes] Minuten anhalten (0 = aus). Gilt auch, wenn das Video auf dem PC läuft. */
+    fun startSleepTimer(minutes: Int) {
+        sleepJob?.cancel()
+        if (minutes <= 0) {
+            _sleep.value = SleepTimer()
+            return
+        }
+        val timer = SleepTimer.minutes(minutes, sleepClock())
+        _sleep.value = timer
+        sleepJob = scope.launch {
+            timer.untilWarning(sleepClock())?.let {
+                delay(it)
+                _actions.tryEmit(ActionMessage("Schlaf-Timer: noch 1 Minute", "+15 Min.") { startSleepTimer(15) })
+            }
+            delay(timer.leftMs(sleepClock()))
+            _sleep.value = SleepTimer()
+            val playing = if (_remote.value) Cast.state.value?.playWhenReady == true else player.playWhenReady && _now.value != null
+            if (!playing) return@launch
+            if (_remote.value) Cast.pause() else player.pause()
+            _messages.tryEmit("Schlaf-Timer: Wiedergabe angehalten")
+        }
+    }
+
+    /** Schlaf-Timer: nach dem laufenden Video ist Schluss. */
+    fun sleepAtEnd() {
+        sleepJob?.cancel()
+        // In der Endlosschleife gäbe es kein Ende
+        player.repeatMode = Player.REPEAT_MODE_OFF
+        _sleep.value = SleepTimer(atEnd = true)
+    }
+
     /** Gedrückt halten: kurz schneller (z. B. 2×), ohne die gewählte Geschwindigkeit zu ändern. null = wieder normal. */
     fun boostSpeed(value: Float?) {
         if (_remote.value) return
@@ -923,6 +1019,11 @@ object PlayerController {
         saveProgress()
         if (_mode.value != PlayerMode.WATCH) return
         val n = _now.value ?: return
+        if (_sleep.value.atEnd) {
+            _sleep.value = SleepTimer()
+            _messages.tryEmit("Schlaf-Timer: kein weiteres Video")
+            return
+        }
         when {
             hasNext -> load(n.queue[n.queueIndex + 1], null, false, n.queue)
             Library.settings.autoplay -> nextRelated()?.let { load(it, null, false, emptyList()) }
@@ -1029,7 +1130,7 @@ object PlayerController {
     private fun resetSponsorState() {
         sponsorMessages.forEach { it.cancel() }
         sponsorMessages.clear()
-        if (mutedBySponsor && _now.value?.video?.isTwitch != true) player.volume = 1f
+        if (mutedBySponsor && !mutedByTwitchAd) player.volume = 1f
         mutedBySponsor = false
         lastSkip = null
     }

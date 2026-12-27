@@ -199,12 +199,20 @@ private fun MoreVods(login: String, current: String, modifier: Modifier) {
 @Composable
 fun TwitchAdOverlay(compact: Boolean, modifier: Modifier = Modifier) {
     val ads by TwitchPlayer.ads.collectAsStateWithLifecycle()
-    if (compact || (!ads.masked && !ads.bridge)) return
+    // Verdeckt wird, was der Player gerade zeigt – er hängt der Playlist ein paar Sekunden hinterher
+    val cover by PlayerController.twitchCover.collectAsStateWithLifecycle()
+    val covered = cover != null
+    if (compact) {
+        // Mini-Player: kein Text, aber auch keine Werbung
+        if (covered) Box(modifier.fillMaxSize().background(Color.Black))
+        return
+    }
+    if (!covered && !ads.bridge && !ads.archive) return
     // Countdown bis zum Ende der Werbepause laut Twitchs Markierung (jede Sekunde neu)
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(ads.masked, ads.endsAt) {
+    LaunchedEffect(covered, ads.archive, ads.endsAt) {
         nowMs = System.currentTimeMillis()
-        while (ads.masked && ads.endsAt > nowMs) {
+        while (ads.endsAt > nowMs) {
             delay(1000)
             nowMs = System.currentTimeMillis()
         }
@@ -214,8 +222,8 @@ fun TwitchAdOverlay(compact: Boolean, modifier: Modifier = Modifier) {
     Box(
         modifier
             .fillMaxSize()
-            .then(if (ads.masked) Modifier.background(Color.Black) else Modifier),
-        contentAlignment = if (ads.masked) Alignment.Center else Alignment.TopEnd,
+            .then(if (covered) Modifier.background(Color.Black) else Modifier),
+        contentAlignment = if (covered) Alignment.Center else Alignment.TopEnd,
     ) {
         Row(
             Modifier
@@ -235,10 +243,13 @@ fun TwitchAdOverlay(compact: Boolean, modifier: Modifier = Modifier) {
             )
             Text(
                 when {
-                    ads.masked && left in 1..600 ->
-                        (if (ads.hold) "Twitch zeigt gerade überall Werbung" else "Werbung läuft stumm im Hintergrund") + " – noch ca. $left s"
-                    ads.masked && ads.hold -> "Twitch zeigt gerade überall Werbung – gleich geht's live weiter"
-                    ads.masked -> "Werbung läuft stumm im Hintergrund"
+                    covered && ads.archiveSoon -> "Werbepause – gleich geht's zeitversetzt aus der Aufzeichnung weiter"
+                    covered && left in 1..600 ->
+                        (if (cover?.hold == true) "Twitch zeigt gerade überall Werbung" else "Werbung läuft stumm im Hintergrund") + " – noch ca. $left s"
+                    covered && cover?.hold == true -> "Twitch zeigt gerade überall Werbung – gleich geht's live weiter"
+                    covered -> "Werbung läuft stumm im Hintergrund"
+                    ads.archive && left in 1..600 -> "Werbepause (noch ca. $left s) – läuft zeitversetzt weiter"
+                    ads.archive -> "Werbepause – läuft zeitversetzt weiter"
                     else -> "Werbung übersprungen – kurz in 360p"
                 },
                 color = Color.White,
@@ -250,7 +261,8 @@ fun TwitchAdOverlay(compact: Boolean, modifier: Modifier = Modifier) {
 
 /** Für die Einstellungen: Hinweis, dass Werbung bei Twitch ausgeblendet wird. */
 fun twitchAdNote(): String = "Twitch-Werbung überspringt GX Tube mit dem Werbeblocker aus Adblock GX: Während einer Werbepause läuft der " +
-    "Stream über eine werbefreie zweite Twitch-Sitzung weiter (kurz in 360p). Nur wenn Twitch überall Werbung zeigt, kommt so lange ein schwarzes Bild."
+    "Stream über eine werbefreie zweite Twitch-Sitzung weiter (kurz in 360p). Zeigt Twitch überall Werbung, läuft er ein paar Sekunden zeitversetzt aus seiner laufenden Aufzeichnung weiter. " +
+    "Ein schwarzes Bild kommt nur noch, wenn der Kanal keine hat."
 
 /** Läuft gerade ein Twitch-Video im Player? */
 fun isTwitchPlaying(): Boolean = PlayerController.now.value?.video?.isTwitch == true

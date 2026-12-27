@@ -317,9 +317,12 @@ fun VideoRow(
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(4.dp))
-            if (showChannel) Text(video.channelName, style = MetaStyle, color = Yt.colors.textSecondary, maxLines = 1)
+            if (showChannel) {
+                Text(video.channelName, style = MetaStyle, color = Yt.colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             Text(
-                Fmt.joinDot(Fmt.views(video.viewCount), Fmt.ago(video.uploadedAt, video.uploadedText)),
+                // Wird es eng, bricht die Zeile am Punkt um und nicht mitten in „vor 2 Tagen“
+                Fmt.joinDot(Fmt.views(video.viewCount).unbroken(), Fmt.ago(video.uploadedAt, video.uploadedText).unbroken()),
                 style = MetaStyle,
                 color = Yt.colors.textSecondary,
                 maxLines = 2,
@@ -328,6 +331,9 @@ fun VideoRow(
         VideoMenuButton(video, extraMenu, Modifier.padding(top = 0.dp))
     }
 }
+
+/** Mit geschützten Leerzeichen: bleibt beim Umbruch in einer Zeile. */
+private fun String.unbroken(): String = replace(' ', '\u00A0')
 
 /** Hochkant-Karte für Shorts (Startseite, Kanal). */
 @Composable
@@ -674,7 +680,15 @@ fun EmptyBox(
             .padding(horizontal = 32.dp, vertical = 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(icon, null, tint = Yt.colors.textSecondary, modifier = Modifier.size(96.dp))
+        Box(
+            Modifier
+                .size(112.dp)
+                .clip(CircleShape)
+                .background(Brush.verticalGradient(listOf(Yt.colors.chip, Yt.colors.card))),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, null, tint = Yt.colors.textSecondary, modifier = Modifier.size(52.dp))
+        }
         Spacer(Modifier.height(16.dp))
         Text(title, fontSize = 20.sp, fontWeight = FontWeight.Medium, color = Yt.colors.text, textAlign = TextAlign.Center)
         Spacer(Modifier.height(8.dp))
