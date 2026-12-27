@@ -65,8 +65,27 @@ data class TwitchAdState(
     /** Steht noch etwas bevor, das verdeckt werden muss? */
     fun pending(clock: Long?): Boolean = masked || (clock != null && covers.any { clock < it.until + COVER_MARGIN })
 
-    private companion object {
-        const val COVER_MARGIN = 300L
+    /**
+     * Wohin springen, wenn das schwarze Ersatzbild nicht mehr nötig ist: an sein Ende, sobald dahinter genug Stream geladen
+     * ist – sonst null. Es füllt die Zeit, bis es weitergeht; der Player zeigte es früher trotzdem bis zum letzten Stück.
+     * [bufferedUntil]: bis zu welcher Uhrzeit des Streams der Player geladen hat.
+     */
+    fun skipBlack(clock: Long?, bufferedUntil: Long): Long? {
+        if (clock == null || masked) return null
+        val black = covers.lastOrNull { it.hold && clock >= it.from && clock < it.until - COVER_MARGIN } ?: return null
+        val reserve = if (archive) RESERVE_ARCHIVE_MS else RESERVE_MS
+        return if (bufferedUntil - black.until >= reserve) black.until else null
+    }
+
+    companion object {
+        private const val COVER_MARGIN = 300L
+        private const val RESERVE_MS = 5_000L
+
+        /** Die Aufzeichnung liefert nur alle 10 s nach */
+        private const val RESERVE_ARCHIVE_MS = 14_000L
+
+        /** So weit hinter live (statt etwa 4 s) lohnt es sich, nach der Aufzeichnung vorzuspringen statt langsam aufzuholen */
+        const val JUMP_MS = 14_000L
     }
 }
 

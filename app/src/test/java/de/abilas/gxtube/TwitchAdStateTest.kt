@@ -13,6 +13,19 @@ import org.junit.Test
 class TwitchAdStateTest {
 
     @Test
+    fun blackEndsAsSoonAsEnoughOfTheStreamIsBuffered() {
+        val black = TwitchAdState(masked = true, hold = true).let { it.copy(covers = it.withCover(100_000, 110_000, true)) }
+        assertEquals("die Playlist ist noch schwarz", null, black.skipBlack(102_000, 130_000))
+        val s = black.copy(masked = false, hold = false)
+        assertEquals("zu wenig Vorrat", null, s.skipBlack(102_000, 113_000))
+        assertEquals(110_000L, s.skipBlack(102_000, 115_000))
+        assertEquals("Aufzeichnung: mehr Vorrat nötig", null, s.copy(archive = true).skipBlack(102_000, 115_000))
+        assertEquals("schon vorbei", null, s.skipBlack(110_050, 120_000))
+        val ad = TwitchAdState().let { it.copy(covers = it.withCover(100_000, 110_000, false)) }
+        assertEquals("verdeckte Werbung wird nicht übersprungen", null, ad.skipBlack(102_000, 130_000))
+    }
+
+    @Test
     fun coveredWhileThePlayerShowsTheAdNotWhileThePlaylistHasIt() {
         var s = TwitchAdState()
         s = s.copy(masked = true, covers = s.withCover(100_000, 104_000, false))

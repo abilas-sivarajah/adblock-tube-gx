@@ -239,11 +239,28 @@ object PlayerController {
                     val cover = a.coverAt(clock)
                     _twitchCover.value = cover
                     muteTwitchAd(cover != null && !cover.hold)
+                    a.skipBlack(clock, (clock ?: 0) + player.totalBufferedDuration)?.let { to ->
+                        player.seekTo(player.currentPosition + to - clock!! + 50)
+                    }
                     if (!a.pending(clock)) return@collectLatest
                     delay(if (player.isPlaying) 100 else 400)
                 }
                 _twitchCover.value = null
                 muteTwitchAd(false)
+            }
+        }
+        // Mitten in der Werbung geöffnet: Der Stream begann mit der Aufzeichnung (10-s-Stücke) und bliebe danach lange
+        // zurück – mit 1,04-facher Geschwindigkeit dauerte das Aufholen Minuten
+        scope.launch {
+            var from: String? = null
+            TwitchPlayer.ads.map { it.archive }.distinctUntilChanged().collectLatest { on ->
+                val id = _now.value?.takeIf { it.isLive }?.video?.id
+                if (on) from = id
+                if (on || from == null || from != id) return@collectLatest
+                from = null
+                delay(3_000) // erst die Playlist der nächsten Quelle
+                val behind = player.duration - player.currentPosition
+                if (_now.value?.video?.id == id && player.duration != C.TIME_UNSET && behind > TwitchAdState.JUMP_MS) player.seekToDefaultPosition()
             }
         }
     }

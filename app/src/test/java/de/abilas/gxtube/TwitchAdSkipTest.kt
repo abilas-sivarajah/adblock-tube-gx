@@ -106,6 +106,8 @@ class TwitchAdSkipTest {
         val vodTokenCalls = ArrayList<Pair<String, Map<String, String>>>()
         var vodUsherCalls = 0
         val cdnFetches: MutableList<String> = java.util.Collections.synchronizedList(ArrayList())
+        /** Sitzungen, deren Playlist gerade nicht kommt (HTTP 503) */
+        val failing: MutableSet<String> = ConcurrentHashMap.newKeySet()
         /** Zweite Qualität (480p) in der Master-Playlist */
         var twoQualities = false
 
@@ -257,6 +259,7 @@ class TwitchAdSkipTest {
                     if (session == "proxyads") ads += session
                     fetched.merge(session, 1, Int::plus)
                     slow[session]?.let { Thread.sleep(it) }
+                    if (session in failing) return@Interceptor answer(503, "")
                     playlist(session)
                 }
                 else -> error("unerwartet: $url")
@@ -1406,6 +1409,34 @@ class TwitchAdSkipTest {
         assertEquals(null, tw.vodTokenCalls.first().second["Authorization"])
         val device = tw.archiveHeaders.entries.first { it.key.equals("X-Device-Id", true) }.value
         assertFalse("eigene Geräte-ID", device == TwitchAdBlock.sharedDeviceId)
+    }
+
+    @Test
+    fun aHiccupOfTheAdFreeSourcePlaysTheBufferInsteadOfBlack() {
+        val tw = FakeTwitch()
+        val ab = player(tw, ArrayList(), config = classic.copy(failKeep = 60))
+        refresh(ab)
+        tw.ads += listOf("native") + hq + "picture-by-picture"
+        tw.head++
+        val bridge = refresh(ab)
+        assertTrue(bridge.segs.last().uri.contains("/autoplay/"))
+        tw.failing += "autoplay"
+        tw.head++
+        val kept = refresh(ab)
+        assertEquals("kein schwarzes Bild", 0, hold(kept))
+        assertEquals("die Playlist bleibt, wie sie war", bridge.segs.last().uri, kept.segs.last().uri)
+        tw.failing.clear()
+        tw.head++
+        assertEquals("antwortet wieder: ohne Schwarz weiter", 0, hold(refresh(ab)))
+        // bleibt sie weg, kommt doch das Ersatzbild (nie die Werbung)
+        tw.failing += "autoplay"
+        tw.head++
+        refresh(ab)
+        Thread.sleep(80)
+        tw.head++
+        val p = refresh(ab)
+        assertTrue(hold(p) > 0)
+        assertTrue(noAds(p))
     }
 
     /** Ein Kanal, dessen Name "stitched" enthält: seine Aufzeichnung (der Name steht im Pfad) ist keine Werbung. */

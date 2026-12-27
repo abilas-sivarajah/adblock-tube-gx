@@ -170,6 +170,8 @@ class TwitchAdBlock(
         val archiveKeep: Long = 3000,
         /** nach der Aufzeichnung zurück zu live: höchstens so viel überspringen */
         val archiveMaxDebt: Long = 20000,
+        /** Die werbefreie Quelle antwortet gerade nicht (Netz): So lange bleibt die Playlist des Players, wie sie ist (Puffer) */
+        val failKeep: Long = 1500,
         /**
          * Ersatz-Sitzungen (Stand 12/2026), die saubersten zuerst; "<playerType>@<plattform>" fragt als andere App
          * ("site@android" mit der Client-ID der Android-App), "tv" als TV-App. embed / picture-by-picture tragen oft Werbung.
@@ -547,6 +549,8 @@ class TwitchAdBlock(
         /** Seit wann der Player auf der Aufzeichnung ist bzw. auf sie wartet und seinen Puffer spielt (0: nicht) */
         var archiveSince = 0L
         var archiveKeepSince = 0L
+        /** Seit wann die werbefreie Quelle des Players nicht antwortet (0: tut sie) */
+        var failSince = 0L
         /** Aus der eigenen Playlist, für die Aufzeichnung: Live-Kante und Uhrzeit von Sendesekunde 0 */
         @Volatile var liveEnd = 0L
         @Volatile var elapsedBase: Long? = null
@@ -1175,6 +1179,7 @@ class TwitchAdBlock(
                 events(Event.BackupUsed(b.type))
             }
             b.session.trusted = true
+            ctx.failSince = 0
             ctx.adStats?.let { it.sources[b.type] = (it.sources[b.type] ?: 0) + 1 }
             unmask(ctx)
             setArchive(ctx, false)
@@ -1216,6 +1221,18 @@ class TwitchAdBlock(
             }
         }
         for (b in picks) use(b, true)?.let { return it }
+
+        // Die werbefreie Quelle, auf der der Player ist, antwortet nicht (Netz, Sitzung abgelaufen), und sonst ist gerade
+        // nichts werbefrei: Er hat noch ein paar Sekunden im Puffer – seine Playlist bleibt einen Moment, wie sie ist
+        // (T.failKeep), meist antwortet sie bei der nächsten Abfrage wieder. Kein Schwarz wegen eines Aussetzers.
+        val hiccup = if (curType != null && cur == null) ctx.tl.texts[url]?.takeIf { now() - it.second < 4000 }?.first else null
+        if (hiccup != null) {
+            if (ctx.failSince == 0L) {
+                ctx.failSince = now()
+                note("$curType antwortet nicht: erst den Puffer")
+            }
+            if (now() - ctx.failSince < T.failKeep) return hiccup
+        }
 
         // Nichts werbefrei
         setBridge(ctx, false)
@@ -1332,6 +1349,7 @@ class TwitchAdBlock(
         ctx.adStats = AdStats(now())
         ctx.tl.coverFrom = 0
         ctx.tl.coverUntil = 0
+        ctx.failSince = 0
         ctx.sessions.values.forEach { if (it.last == "werbung") it.retryAt = 0 } // neue Werbepause: neu fragen
         events(Event.AdStart)
     }
@@ -2292,7 +2310,13 @@ class TwitchAdBlock(
         }
         if (entries.isEmpty()) return null
         tl.hist[url] = entries
-        cur.forEach { if (it.ad) tl.cover(it.opdt, (it.dur * 1000).toLong()) }
+        // Wo der Player sie sieht: ExoPlayer rechnet vom Zeitstempel des ersten Stücks mit den Längen weiter
+        var at = entries.first().opdt
+        for (e in entries) {
+            val ms = (e.dur * 1000).toLong()
+            if (e.ad) tl.cover(at ?: e.opdt, ms)
+            at = at?.plus(ms)
+        }
         cur.lastOrNull { !it.ad && it.pdt != null }?.let { tl.contentEnd = max(tl.contentEnd, it.pdt!! + (it.dur * 1000).toLong()) }
         val last = entries.last()
         if (last.out > tl.lastOut) {
