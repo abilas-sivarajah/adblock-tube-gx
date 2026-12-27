@@ -1055,6 +1055,9 @@ class TwitchAdSkipTest {
         refresh(ab)
         val deadline = System.currentTimeMillis() + 3000
         val want = listOf("autoplay/android", "autoplay/ios", "channel_home_live/web", "dashboard/web")
+        // Eine erst jetzt geöffnete Brücke braucht drei Anfragen (Token, Master, Playlist), eine vorgewärmte nur eine. Hier
+        // antwortet alles sofort – ohne diese Verzögerung entschiede unter Last der Zufall, welche zuerst da ist.
+        tw.slow["picture-by-picture"] = 300
         while (System.currentTimeMillis() < deadline && !synchronized(tw.tokenRequests) { tw.tokenRequests.containsAll(want) }) Thread.sleep(10)
         assertTrue(tw.tokenRequests.toString(), tw.tokenRequests.containsAll(want))
         Thread.sleep(50)
