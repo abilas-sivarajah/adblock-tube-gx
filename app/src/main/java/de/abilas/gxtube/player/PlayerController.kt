@@ -186,6 +186,9 @@ object PlayerController {
     private var lastSkip: SponsorSegment? = null
     /** Gewählte Untertitel (bleiben beim Qualitätswechsel). */
     private var captionChoice: StreamResolver.CaptionTrack? = null
+    /** Original-Tonspur der aktuellen Quelle, wenn es mehrere gibt (audioTrackId). */
+    private var audioOriginal: String? = null
+
     /** Gewählte Tonspur (audioTrackId, null = Original). */
     private var audioChoice: String? = null
     /** Höhen, zwischen denen die aktuelle Quelle ohne Neuladen wechseln kann (leer = nur durch Neuladen). */
@@ -356,10 +359,15 @@ object PlayerController {
                 // Gewählte Untertitel und Tonspur genau festlegen, sobald die Spuren der Quelle bekannt sind
                 val n = _now.value ?: return
                 if (n.video.isTwitch || _remote.value || tracks.isEmpty) return
-                if (n.isLive || sourceIsManifest) updateLiveOptions(tracks)
-                val overrides = player.trackSelectionParameters.overrides.keys
-                captionChoice?.let { c -> if (overrides.none { it.type == C.TRACK_TYPE_TEXT }) applyCaptionSelection(c) }
-                if (audioChoice != null && overrides.none { it.type == C.TRACK_TYPE_AUDIO }) applyAudioSelection()
+                if (n.isLive || sourceIsManifest) {
+                    updateLiveOptions(tracks)
+                    updateAudioOptions(tracks)
+                }
+                val overrides = player.trackSelectionParameters.overrides
+                captionChoice?.let { c -> if (overrides.keys.none { it.type == C.TRACK_TYPE_TEXT }) applyCaptionSelection(c) }
+                // Auch das Original festlegen: ExoPlayer nimmt sonst womöglich die Sprache des Handys
+                val audio = audioOverride(tracks)
+                if (audio != null && overrides[audio.mediaTrackGroup] != audio) applyAudioSelection()
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -463,6 +471,7 @@ object PlayerController {
         sourceLadder = emptyList()
         sourceAudioSets = emptyMap()
         sourceIsManifest = false
+        audioOriginal = null
         player.stop()
         player.clearMediaItems()
         if (repeatVideo != video.id) repeatVideo = null
@@ -504,7 +513,9 @@ object PlayerController {
                 val maxHeight = qualityOverride ?: cap
                 val captions = if (live) emptyList() else StreamResolver.captionTracks(info)
                 val audioTracks = if (live) emptyList() else StreamResolver.audioTracks(info)
-                audioChoice = audioChoice?.takeIf { id -> audioTracks.any { it.id == id } }
+                // Leer: Es gibt nur das Manifest – welche Spuren darin stecken, zeigt sich erst beim Laden
+                audioChoice = audioChoice?.takeIf { id -> audioTracks.isEmpty() || audioTracks.any { it.id == id } }
+                audioOriginal = audioTracks.firstOrNull { it.original }?.id
                 // Untertitel: gewählte behalten, sonst automatisch in der eingestellten Sprache
                 val caption = captionChoice?.let { c -> captions.firstOrNull { it.key == c.key } }
                     ?: if (!shorts && settings0.captions) preferredCaption(captions, settings0.captionLang) else null
@@ -948,16 +959,36 @@ object PlayerController {
 
     // ------------------------------------------------------------ Tonspur
 
-    /** Tonspur [audioChoice] festlegen (null: ExoPlayer nimmt das Original – im Manifest als "main" markiert). */
+    /** Tonspur [audioChoice] (null: das Original) festlegen; ist sie nicht zu finden, entscheidet ExoPlayer. */
     private fun applyAudioSelection() {
         val b = player.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_AUDIO)
-        val setId = audioChoice?.let { sourceAudioSets[it] }?.toString()
-        if (setId != null) {
-            player.currentTracks.groups
-                .firstOrNull { g -> g.type == C.TRACK_TYPE_AUDIO && g.mediaTrackGroup.id.let { it == setId || it.endsWith(":$setId") } }
-                ?.let { b.setOverrideForType(TrackSelectionOverride(it.mediaTrackGroup, 0)) }
-        }
+        audioOverride(player.currentTracks)?.let { b.setOverrideForType(it) }
         player.trackSelectionParameters = b.build()
+    }
+
+    /** Die gewünschte Tonspur in den Spuren der Quelle – null, solange sie noch nicht bekannt sind oder es nur eine gibt. */
+    private fun audioOverride(tracks: Tracks): TrackSelectionOverride? {
+        val id = audioChoice ?: audioOriginal ?: return null
+        val setId = sourceAudioSets[id]?.toString()
+        val group = tracks.groups.firstOrNull { g ->
+            g.type == C.TRACK_TYPE_AUDIO && if (setId != null) {
+                g.mediaTrackGroup.id.let { it == setId || it.endsWith(":$setId") }
+            } else HlsAudio.trackOf(g.getTrackFormat(0))?.id == id
+        } ?: return null
+        // Im HLS-Manifest steckt jede Spur zweimal: HE-AAC mit 48 kbit/s und AAC mit 128 kbit/s
+        val best = (0 until group.length).filter { group.isTrackSupported(it) }
+            .maxByOrNull { if (group.getTrackFormat(it).codecs.orEmpty().contains("mp4a.40.5")) 0 else 1 } ?: 0
+        return TrackSelectionOverride(group.mediaTrackGroup, best)
+    }
+
+    /** Livestreams und Videos über das Manifest: Welche Tonspuren es gibt, steht erst jetzt fest. */
+    private fun updateAudioOptions(tracks: Tracks) {
+        val options = StreamResolver.manifestAudioTracks(
+            tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.mapNotNull { HlsAudio.trackOf(it.getTrackFormat(0)) },
+        )
+        if (options.isEmpty()) return
+        audioOriginal = options.firstOrNull { it.original }?.id
+        if (options != _now.value?.audioTracks) _now.update { it?.copy(audioTracks = options, audioTrack = audioChoice) }
     }
 
     /** Tonspur wählen (Original / Synchronfassung): in der Quelle umschalten, sonst mit dieser Spur neu laden. */
@@ -967,7 +998,7 @@ object PlayerController {
         if (id != null && n.audioTracks.none { it.id == id }) return
         audioChoice = id
         _now.update { it?.copy(audioTrack = id) }
-        if (id == null || id in sourceAudioSets) {
+        if (id == null || sourceIsManifest || n.isLive || id in sourceAudioSets) {
             applyAudioSelection()
             return
         }

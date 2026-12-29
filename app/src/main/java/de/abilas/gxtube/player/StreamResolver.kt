@@ -237,14 +237,46 @@ object StreamResolver {
      * mehrfach (Chinesisch vereinfacht/traditionell), mit Zusatz – ohne Sprache der Name von YouTube.
      */
     fun audioTracks(info: StreamInfo): List<AudioOption> {
-        val byTrack = info.audioStreams.filter { usable(it) && !it.audioTrackId.isNullOrBlank() }.groupBy { it.audioTrackId!! }
-        if (byTrack.size < 2) return emptyList()
+        val original = originalAudioId(info.audioStreams)
+        return audioOptions(
+            info.audioStreams.filter { usable(it) && !it.audioTrackId.isNullOrBlank() }.distinctBy { it.audioTrackId }.map {
+                AudioTrackData(it.audioTrackId!!, it.audioLocale, it.audioTrackName, it.audioTrackId == original, it.audioTrackType == AudioTrackType.DESCRIPTIVE)
+            },
+        )
+    }
+
+    /** Dasselbe für Videos und Livestreams aus dem HLS-Manifest (siehe [HlsAudio]). */
+    fun manifestAudioTracks(tracks: List<HlsAudio.Track>): List<AudioOption> = audioOptions(
+        tracks.distinctBy { it.id }.map {
+            val locale = Locale.forLanguageTag(it.id.substringBeforeLast('.')).takeIf { l -> l.language.isNotBlank() }
+            AudioTrackData(it.id, locale, it.name, it.original, it.descriptive)
+        },
+    )
+
+    /**
+     * audioTrackId des Originals, wenn es mehrere Tonspuren gibt. YouTube kennzeichnet es meist; fehlt das, steht es im
+     * Namen ("English original") oder in der Nummer hinter der Sprache (".4" = Original, ".3"/".10" = Synchronfassung).
+     */
+    internal fun originalAudioId(streams: List<AudioStream>): String? {
+        val tracks = streams.filter { !it.audioTrackId.isNullOrBlank() }.distinctBy { it.audioTrackId }
+        if (tracks.size < 2) return null
+        return (
+            tracks.firstOrNull { it.audioTrackType == AudioTrackType.ORIGINAL }
+                ?: tracks.firstOrNull { it.audioTrackName.orEmpty().contains("original", true) }
+                ?: tracks.firstOrNull { it.audioTrackId!!.endsWith(".4") }
+                ?: tracks.singleOrNull { it.audioTrackType == null }
+            )?.audioTrackId
+    }
+
+    private class AudioTrackData(val id: String, val locale: Locale?, val name: String?, val original: Boolean, val descriptive: Boolean)
+
+    private fun audioOptions(tracks: List<AudioTrackData>): List<AudioOption> {
+        if (tracks.size < 2) return emptyList()
         fun language(l: Locale?) = l?.getDisplayLanguage(Locale.GERMAN)?.takeIf { it.isNotBlank() && it != l.language }
             ?.replaceFirstChar { it.titlecase(Locale.GERMAN) }
-        val counts = byTrack.values.mapNotNull { language(it.first().audioLocale) }.groupingBy { it }.eachCount()
-        return byTrack.map { (id, streams) ->
-            val s = streams.first()
-            val locale = s.audioLocale
+        val counts = tracks.mapNotNull { language(it.locale) }.groupingBy { it }.eachCount()
+        return tracks.map { s ->
+            val locale = s.locale
             val lang = language(locale)
             val name = when {
                 lang != null && (counts[lang] ?: 0) > 1 ->
@@ -252,21 +284,22 @@ object StreamResolver {
                         .replace("(HANS)", "(vereinfacht)", ignoreCase = true)
                         .replace("(HANT)", "(traditionell)", ignoreCase = true)
                 lang != null -> lang
-                else -> s.audioTrackName?.trim()?.takeIf { it.isNotEmpty() } ?: id
+                else -> s.name?.trim()?.takeIf { it.isNotEmpty() } ?: s.id
             }
-            val label = when (s.audioTrackType) {
-                AudioTrackType.ORIGINAL -> if (name.contains("original", true)) name else "$name (Original)"
-                AudioTrackType.DESCRIPTIVE -> "$name (Audiodeskription)"
+            val label = when {
+                s.original -> if (name.contains("original", true)) name else "$name (Original)"
+                s.descriptive -> "$name (Audiodeskription)"
                 else -> name
             }
-            AudioOption(id, label, locale?.language?.takeIf { it.isNotBlank() }, s.audioTrackType == AudioTrackType.ORIGINAL)
+            AudioOption(s.id, label, locale?.language?.takeIf { it.isNotBlank() }, s.original)
         }.sortedWith(compareByDescending<AudioOption> { it.original }.thenBy { it.label.lowercase(Locale.GERMAN) })
     }
 
     /** Ton der Spur [trackId] (null: das Original). */
     private fun pickAudio(info: StreamInfo, trackId: String? = null): AudioStream? {
         val usableAudio = info.audioStreams.filter { usable(it) }
-        val chosen = if (trackId != null) usableAudio.filter { it.audioTrackId == trackId } else emptyList()
+        fun track(id: String?) = if (id != null) usableAudio.filter { it.audioTrackId == id } else emptyList()
+        val chosen = track(trackId).ifEmpty { track(originalAudioId(usableAudio)) }
         return bestAudio(
             chosen.ifEmpty {
                 usableAudio.filter { it.audioTrackType == null || it.audioTrackType == AudioTrackType.ORIGINAL }.ifEmpty { usableAudio }
@@ -354,6 +387,7 @@ object StreamResolver {
             val dash = info.dashMpdUrl
             val source = when {
                 !hls.isNullOrEmpty() -> HlsMediaSource.Factory(liveDataSource)
+                    .setPlaylistParserFactory(HlsAudio.ParserFactory())
                     .setAllowChunklessPreparation(true)
                     .createMediaSource(liveItem(item, hls))
                 !dash.isNullOrEmpty() -> DashMediaSource.Factory(liveDataSource)
@@ -438,6 +472,7 @@ object StreamResolver {
         val dash = info.dashMpdUrl
         val source = when {
             !hls.isNullOrEmpty() -> HlsMediaSource.Factory(liveDataSource)
+                .setPlaylistParserFactory(HlsAudio.ParserFactory())
                 .setAllowChunklessPreparation(true)
                 .createMediaSource(item.buildUpon().setUri(hls).setMimeType(MimeTypes.APPLICATION_M3U8).build())
             !dash.isNullOrEmpty() -> DashMediaSource.Factory(liveDataSource)
@@ -492,8 +527,7 @@ object StreamResolver {
         }
         if (video.size < 2) return null
 
-        // Tonspuren: je Sprachfassung die beste (das Original wählt ExoPlayer von selbst – YouTube kennzeichnet
-        // es im Manifest als "main")
+        // Tonspuren: je Sprachfassung die beste (welche läuft, legt PlayerController fest)
         val audioByTrack = info.audioStreams
             .filter { usable(it) && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.itagItem != null }
             .groupBy { it.audioTrackId.orEmpty() }
