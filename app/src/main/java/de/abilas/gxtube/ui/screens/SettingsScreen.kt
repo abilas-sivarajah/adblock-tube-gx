@@ -123,7 +123,7 @@ fun SettingsScreen() {
                 ) { Library.updateSettings { st -> st.copy(sponsorBlock = it) } }
             }
             if (s.sponsorBlock) {
-                item { ChoiceRow("Was übersprungen wird", s.sponsorCategories.joinToString(", ") { SponsorBlock.label(it) }) { dialog = "sponsor" } }
+                item { ChoiceRow("Was übersprungen wird", s.sponsorCategories.joinToString(", ") { SponsorBlock.label(it) }.ifEmpty { "Nichts ausgewählt" }) { dialog = "sponsor" } }
                 item {
                     Text(
                         "Dazu: Highlight des Videos (Knopf unter dem Video), als „stumm“ markierte Abschnitte werden stumm geschaltet, Kapitel aus SponsorBlock, wenn YouTube keine hat. Nach dem Überspringen holt „Rückgängig“ den Abschnitt zurück.",
@@ -300,7 +300,7 @@ fun SettingsScreen() {
                         is Updater.State.UpToDate -> "Du hast die neueste Version (${Updater.currentVersion})"
                         else -> "Installiert: ${Updater.currentVersion}"
                     },
-                ) { scope.launch { Updater.checkNow() } }
+                ) { Updater.checkNow() }
             }
             item {
                 Text(

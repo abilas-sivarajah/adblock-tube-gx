@@ -126,6 +126,13 @@ enum class ClipPeriod(val gql: String, val label: String) {
 
 class TwitchException(message: String, val code: String? = null, val signIn: Boolean = false) : IOException(message)
 
+/** Fehler für die Oberfläche: Twitchs eigene Meldung oder "keine Verbindung" (statt "Unable to resolve host …"). */
+internal fun twitchErrorText(t: Throwable): String = when (t) {
+    is TwitchException -> t.message ?: "Twitch ist gerade nicht erreichbar"
+    is IOException -> "Keine Verbindung zu Twitch. Bitte Internet prüfen."
+    else -> t.message ?: "Twitch ist gerade nicht erreichbar"
+}
+
 /**
  * Twitch über die GraphQL-Schnittstelle von twitch.tv – Live-Streams, VODs, Kategorien, Kanäle,
  * Wiedergabe-Adressen und die Anmeldung per Code (twitch.tv/activate, wie die Fernseher-App).
@@ -150,7 +157,8 @@ object TwitchApi {
 
     /** Konto für Abfragen (gesetzt von [TwitchAccount]). */
     @Volatile var auth: (() -> Pair<String, String>?)? = null // (Token, Client-ID)
-    @Volatile var onUnauthorized: () -> Unit = {}
+    /** Twitch hat dieses Token abgelehnt; true = es wurde erneuert, die Anfrage lohnt sich noch einmal. */
+    @Volatile var onUnauthorized: suspend (String) -> Boolean = { false }
 
     // ------------------------------------------------------------ IDs
 
@@ -209,7 +217,7 @@ object TwitchApi {
             val text = r.body.string()
             val obj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
             if (r.code == 401 || obj?.get("status")?.str == "401") {
-                if (account != null) onUnauthorized()
+                if (account != null && onUnauthorized(account.first)) return@withContext gql(query, variables, withAuth, clientId)
                 throw TwitchException("Twitch-Anmeldung abgelaufen", "401", signIn = true)
             }
             if (!r.isSuccessful || obj == null) throw TwitchException("Twitch antwortet nicht (HTTP ${r.code})")
@@ -222,7 +230,7 @@ object TwitchApi {
                 throw TwitchException("Twitch: ${error ?: "unbekannter Fehler"}")
             }
             if (account != null && error != null && error.contains("unauthenticated", true)) {
-                onUnauthorized()
+                if (onUnauthorized(account.first)) return@withContext gql(query, variables, withAuth, clientId)
                 throw TwitchException("Twitch-Anmeldung abgelaufen", "401", signIn = true)
             }
             data
@@ -753,7 +761,7 @@ object TwitchApi {
             if (code == 401) {
                 // Fehlende Berechtigung heißt nicht, dass die Anmeldung abgelaufen ist
                 if (message.contains("scope", true)) throw TwitchException("Twitch erlaubt das Lesen der gefolgten Kanäle nicht ($message)", "scope", signIn = true)
-                onUnauthorized()
+                if (onUnauthorized(account.first)) return@withContext followedHelix(userId, limit)
                 throw TwitchException("Twitch-Anmeldung abgelaufen", "401", signIn = true)
             }
             if (code !in 200..299 || j == null) throw TwitchException("Twitch-API: HTTP $code ${message}".trim())
@@ -861,6 +869,9 @@ object TwitchApi {
                 "slow_down" in msg -> delayMs += 5000
                 Regex("expired|invalid device code", RegexOption.IGNORE_CASE).containsMatchIn(msg) -> throw DeviceLoginException("expired", "Der Code ist abgelaufen")
                 msg.contains("denied", true) -> throw DeviceLoginException("denied", "Die Anmeldung wurde abgelehnt")
+                // Twitch ist kurz überlastet oder gestört: weiter warten, der Code gilt noch
+                status == 429 -> delayMs += 5000
+                status == 408 || status !in 400..499 -> Unit
                 else -> throw DeviceLoginException("error", msg.ifBlank { "HTTP $status" })
             }
         }
@@ -879,11 +890,10 @@ object TwitchApi {
     suspend fun refresh(t: Tokens): Tokens {
         val refresh = t.refreshToken ?: throw TwitchException("Twitch-Anmeldung abgelaufen", "401", signIn = true)
         val (status, j) = postForm("https://id.twitch.tv/oauth2/token", "client_id" to t.clientId, "grant_type" to "refresh_token", "refresh_token" to refresh)
-        // Nur eine Ablehnung (4xx) heißt "abgelaufen" – Server- und Netzfehler sind vorübergehend
-        if (status in 400..499) throw TwitchException("Twitch-Anmeldung abgelaufen", "401", signIn = true)
-        if (status !in 200..299) throw TwitchException("Twitch ist gerade nicht erreichbar (HTTP $status)")
-        if (j["access_token"].str == null) throw TwitchException("Twitch-Anmeldung abgelaufen", "401", signIn = true)
-        return tokens(j, refresh).copy(clientId = t.clientId)
+        // Nur eine Ablehnung heißt "abgelaufen" – Server-, Last- und Netzfehler (auch 408 und 429) sind vorübergehend
+        if (status == 400 || status == 401 || status == 403) throw TwitchException("Twitch-Anmeldung abgelaufen", "401", signIn = true)
+        if (status !in 200..299 || j["access_token"].str == null) throw TwitchException("Twitch ist gerade nicht erreichbar (HTTP $status)")
+        return tokens(j, refresh).let { it.copy(clientId = t.clientId, scopes = it.scopes.ifEmpty { t.scopes }) }
     }
 
     data class Validation(val login: String, val userId: String?, val scopes: List<String>)

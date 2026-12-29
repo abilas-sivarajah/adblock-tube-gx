@@ -4,8 +4,10 @@ import android.content.Context
 import android.util.Log
 import android.webkit.CookieManager
 import de.abilas.gxtube.data.Library
+import de.abilas.gxtube.util.catching
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -13,6 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import java.io.File
 
@@ -35,7 +38,9 @@ object TwitchAccount {
     private const val TAG = "TwitchAccount"
     private var file: File? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** Nur einer erneuert: Das Erneuerungs-Token gilt nur ein einziges Mal. */
     private val refreshing = Mutex()
+    @Volatile private var refreshedAt = 0L
 
     private val _state = MutableStateFlow<TwitchAccountData?>(null)
     val state: StateFlow<TwitchAccountData?> = _state.asStateFlow()
@@ -49,7 +54,7 @@ object TwitchAccount {
                 .onSuccess { _state.value = it }
         }
         TwitchApi.auth = { _state.value?.takeIf { !it.expired }?.let { it.tokens.accessToken to it.tokens.clientId } }
-        TwitchApi.onUnauthorized = { markExpired() }
+        TwitchApi.onUnauthorized = { recover(it) }
         // Twitch verlangt, das Token beim Start zu prüfen; danach die gefolgten Kanäle abgleichen
         scope.launch {
             check()
@@ -73,9 +78,40 @@ object TwitchAccount {
         TwitchFollows.syncFromAccount()
     }
 
-    fun markExpired() {
+    private fun markExpired() {
         val s = _state.value ?: return
         if (!s.expired) save(s.copy(expired = true))
+    }
+
+    /**
+     * Twitch hat das Zugangs-Token [token] abgelehnt: erneuern. true = es gibt jetzt ein anderes, noch einmal versuchen.
+     * Neu anmelden muss man sich erst, wenn Twitch auch das Erneuern ablehnt oder das frische Token nicht annimmt
+     * (früher reichte dafür eine einzige abgelehnte Anfrage).
+     */
+    suspend fun recover(token: String): Boolean = refreshing.withLock {
+        val s = _state.value ?: return@withLock false
+        if (s.expired) return@withLock false
+        if (s.tokens.accessToken == token) {
+            if (System.currentTimeMillis() - refreshedAt < 60_000) markExpired() else renew(s)
+        }
+        val now = _state.value
+        now != null && !now.expired && now.tokens.accessToken != token
+    }
+
+    /** Neues Token holen (nur mit [refreshing]). Darf nicht mittendrin abbrechen – das alte ist danach verbraucht. */
+    private suspend fun renew(s: TwitchAccountData) = withContext(NonCancellable) {
+        val result = runCatching { TwitchApi.refresh(s.tokens) }
+        // Inzwischen abgemeldet oder neu angemeldet: nichts überschreiben
+        val current = _state.value
+        if (current == null || current.tokens != s.tokens) return@withContext
+        result
+            .onSuccess {
+                refreshedAt = System.currentTimeMillis()
+                save(current.copy(tokens = it))
+            }
+            // Kein Netz o. Ä. ist kein Grund, die Anmeldung wegzuwerfen – nur eine Ablehnung von Twitch
+            .onFailure { if ((it as? TwitchException)?.signIn == true) markExpired() }
+        Unit
     }
 
     /** Für den Chat: (Login, Token), wenn schreiben erlaubt ist. */
@@ -91,20 +127,16 @@ object TwitchAccount {
         if (s.expired) return@withLock
         val exp = s.tokens.expiresAt ?: return@withLock
         if (exp - System.currentTimeMillis() > 10 * 60_000) return@withLock
-        runCatching { TwitchApi.refresh(s.tokens) }
-            .onSuccess { save(s.copy(tokens = it)) }
-            // Kein Netz o. Ä. ist kein Grund, die Anmeldung wegzuwerfen – nur eine Ablehnung von Twitch
-            .onFailure { if ((it as? TwitchException)?.signIn == true) markExpired() }
+        renew(s)
     }
 
     /** Ist die Anmeldung noch gültig? (beim Start) */
     suspend fun check() {
         val s = _state.value ?: return
         if (s.expired) return
-        runCatching {
-            val v = TwitchApi.validate(s.tokens.accessToken)
-            if (v == null) save(s.copy(tokens = TwitchApi.refresh(s.tokens)))
-        }.onFailure { if ((it as? TwitchException)?.signIn == true) markExpired() }
+        // Ohne Netz lässt sich nichts prüfen – dann bleibt alles, wie es ist
+        catching { TwitchApi.validate(s.tokens.accessToken) }
+            .onSuccess { if (it == null) recover(s.tokens.accessToken) }
     }
 
     suspend fun logout() {

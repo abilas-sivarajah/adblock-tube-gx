@@ -87,6 +87,7 @@ object SponsorBlock {
         val chapters = all
             .filter { it.actionType == "chapter" && it.description.isNotBlank() }
             .map { Chapter(it.description.trim().take(120), it.startMs) }
+            .distinctBy { it.startMs }
             .sortedBy { it.startMs }
         return SponsorInfo(segments, highlight, full, if (chapters.size >= 2) chapters else emptyList())
     }

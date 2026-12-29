@@ -109,6 +109,8 @@ class MainActivity : ComponentActivity() {
     // ------------------------------------------------------------ Links aus anderen Apps
 
     private fun handleIntent(intent: Intent?) {
+        // Aus "Zuletzt verwendet" geöffnet: Android schickt den alten Link noch einmal – nicht wieder abspielen
+        if (intent != null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         // z. B. adb shell am start -n de.abilas.gxtube/.MainActivity --es gxtube_route subscriptions
         intent?.getStringExtra("gxtube_route")?.let {
             IntentRouter.pending.value = "route:$it"
@@ -238,7 +240,8 @@ class MainActivity : ComponentActivity() {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         inPip.value = isInPictureInPictureMode
         if (!isInPictureInPictureMode && !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-            // Bild-im-Bild-Fenster wurde geschlossen
+            // Bild-im-Bild-Fenster wurde geschlossen: ab jetzt im Hintergrund (sonst startet ein noch ladendes Video)
+            PlayerController.onAppBackground(inPip = false)
             PlayerController.player.pause()
         }
     }

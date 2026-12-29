@@ -79,6 +79,8 @@ class AppNav(private val nav: NavHostController) {
     /** Suche – auf YouTube oder Twitch, je nach Umschalter oben ([youtube]: immer YouTube, z. B. für YouTube-Links). */
     fun openSearch(query: String = "", youtube: Boolean = false) {
         val twitch = !youtube && Library.settings.platform == "twitch"
+        // Aufgeklappter Player läge sonst über der Suche (z. B. bei einem geteilten Such-Link)
+        PlayerController.expanded.value = false
         nav.navigate((if (twitch) "twitch/search?q=" else "search?q=") + Uri.encode(query))
     }
 

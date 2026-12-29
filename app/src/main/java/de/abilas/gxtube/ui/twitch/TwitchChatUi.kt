@@ -69,6 +69,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -175,6 +176,22 @@ private object RecentEmotes {
     }
 }
 
+/** Angefangene Nachricht: Beim Drehen baut sich der Chat neu auf – der Text soll dabei nicht verloren gehen. */
+private object ChatDraft {
+    private var login: String? = null
+    private var text = TextFieldValue("")
+    private var reply: ChatMessage? = null
+
+    fun keep(login: String, text: TextFieldValue, reply: ChatMessage?) {
+        this.login = login
+        this.text = text
+        this.reply = reply
+    }
+
+    fun text(login: String) = if (login == this.login) text else TextFieldValue("")
+    fun reply(login: String) = if (login == this.login) reply else null
+}
+
 /** Vorschlag beim Tippen: Befehl, Nutzer oder Emote. */
 private sealed interface Suggestion {
     val insert: String
@@ -275,8 +292,13 @@ fun ChatPanel(login: String, modifier: Modifier = Modifier, onClose: (() -> Unit
         }
     }
     var stick by remember { mutableStateOf(true) }
-    var input by remember { mutableStateOf(TextFieldValue("")) }
-    var replyTo by remember { mutableStateOf<ChatMessage?>(null) }
+    var input by remember { mutableStateOf(ChatDraft.text(login)) }
+    // Eine Antwort gilt nur im Kanal, in dem die Nachricht steht
+    var replyTo by remember(login) { mutableStateOf(ChatDraft.reply(login)) }
+    // Hier lesen, nicht erst im SideEffect: so läuft er nach jeder Änderung
+    val draft = input
+    val draftReply = replyTo
+    SideEffect { ChatDraft.keep(login, draft, draftReply) }
     var picker by remember { mutableStateOf(false) }
     var pickerSearch by remember { mutableStateOf(false) }
     var sheet by remember { mutableStateOf<Pair<String, ChatMessage?>?>(null) } // Login, angetippte Nachricht
@@ -586,7 +608,9 @@ fun ChatOverlayLayer(modifier: Modifier = Modifier, content: @Composable () -> U
 private fun minutes(m: Int): String = when {
     m < 60 -> "$m Min."
     m < 1440 -> "${m / 60} Std."
+    m < 2880 -> "1 Tag"
     m < 43_200 -> "${m / 1440} Tage"
+    m < 86_400 -> "1 Monat"
     else -> "${m / 43_200} Monate"
 }
 
@@ -1133,44 +1157,34 @@ fun ChatReplayPanel(vod: String, channel: String, roomId: String?, modifier: Mod
         }.getOrDefault(emptyMap())
     }
     LaunchedEffect(vod, extra) {
-        val buffer = ArrayList<de.abilas.gxtube.twitch.ReplayMessage>()
-        var cursor: String? = null
-        var start = -1
+        val buffer = de.abilas.gxtube.twitch.ReplayBuffer()
         var failures = 0
         while (true) {
             val pos = (position.get() / 1000).toInt()
             try {
                 // Gesprungen (oder Anfang): ab hier neu laden
-                if (buffer.isEmpty() || pos < start - 2 || pos > (buffer.lastOrNull()?.offset ?: 0) + 90) {
+                val clock = android.os.SystemClock.elapsedRealtime()
+                if (buffer.needsLoad(pos, clock)) {
                     val from = (pos - 30).coerceAtLeast(0)
-                    val page = de.abilas.gxtube.twitch.TwitchChatReplay.page(vod, from, null, extra)
-                    buffer.clear()
-                    buffer += page.messages
-                    cursor = page.next
-                    start = from
+                    buffer.load(de.abilas.gxtube.twitch.TwitchChatReplay.page(vod, from, null, extra), from, pos, clock)
                 }
                 // Etwas vorausladen
                 var rounds = 0
-                while (cursor != null && (buffer.lastOrNull()?.offset ?: 0) < pos + 20 && rounds++ < 5) {
+                while ((buffer.messages.lastOrNull()?.offset ?: 0) < pos + 20 && rounds++ < 5) {
+                    val cursor = buffer.cursor ?: break
                     val page = de.abilas.gxtube.twitch.TwitchChatReplay.page(vod, null, cursor, extra)
-                    buffer += page.messages
-                    cursor = page.next
+                    buffer.messages += page.messages
+                    buffer.cursor = page.next
                 }
-                // Alte Nachrichten weit hinter der Stelle vergessen
-                if (buffer.size > 3000) {
-                    val keep = buffer.filter { it.offset >= pos - 600 }
-                    buffer.clear()
-                    buffer += keep
-                    start = buffer.firstOrNull()?.offset ?: pos
-                }
-                shown = buffer.asSequence().filter { it.offset <= pos }.map { it.message }.distinctBy { it.id }.toList().takeLast(200)
+                buffer.trim(pos)
+                shown = buffer.messages.asSequence().filter { it.offset <= pos }.map { it.message }.distinctBy { it.id }.toList().takeLast(200)
                 error = null
                 failures = 0
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 failures++
-                if (shown.isEmpty()) error = e.message ?: "Chat konnte nicht geladen werden"
+                if (shown.isEmpty()) error = de.abilas.gxtube.twitch.twitchErrorText(e)
             }
             loading = false
             delay(if (failures > 0) (2000L * failures).coerceAtMost(30_000) else 700)

@@ -63,7 +63,7 @@ object ChatCommands {
         ChatCommand("clear", "", "Chat für alle leeren", ChatCommand.Role.MOD, "moderator:manage:chat_messages"),
         ChatCommand("slow", "[Sekunden]", "Langsamer Modus (Standard 30 s)", ChatCommand.Role.MOD, "moderator:manage:chat_settings"),
         ChatCommand("slowoff", "", "Langsamen Modus aus", ChatCommand.Role.MOD, "moderator:manage:chat_settings"),
-        ChatCommand("followers", "[Dauer]", "Nur Follower (z. B. 10m, 1d – Standard: alle Follower)", ChatCommand.Role.MOD, "moderator:manage:chat_settings"),
+        ChatCommand("followers", "[Dauer]", "Nur Follower (z. B. 10m, 1d; ohne Einheit Minuten – Standard: alle Follower)", ChatCommand.Role.MOD, "moderator:manage:chat_settings"),
         ChatCommand("followersoff", "", "Nur-Follower-Modus aus", ChatCommand.Role.MOD, "moderator:manage:chat_settings"),
         ChatCommand("subscribers", "", "Nur Abonnenten", ChatCommand.Role.MOD, "moderator:manage:chat_settings"),
         ChatCommand("subscribersoff", "", "Nur-Abonnenten-Modus aus", ChatCommand.Role.MOD, "moderator:manage:chat_settings"),
@@ -160,13 +160,13 @@ object ChatCommands {
         TwitchChat.notice("Tippe / für Vorschläge mit Erklärung. @ ergänzt Namen, : ergänzt Emotes.")
     }
 
-    /** Sekunden aus "10m", "1h", "2d", "1w", "30s" oder "600". */
-    fun parseDuration(s: String?): Int? {
+    /** Sekunden aus "10m", "1h", "2d", "1w", "30s" oder "600" (ohne Einheit gilt [unit]). */
+    fun parseDuration(s: String?, unit: Char = 's'): Int? {
         if (s.isNullOrBlank()) return null
         val m = Regex("^(\\d+)([smhdw]?)$", RegexOption.IGNORE_CASE).find(s.trim()) ?: return null
         val n = m.groupValues[1].toLongOrNull() ?: return null
-        val secs = when (m.groupValues[2].lowercase()) {
-            "", "s" -> n
+        val secs = when (m.groupValues[2].lowercase().ifEmpty { unit.toString() }) {
+            "s" -> n
             "m" -> n * 60
             "h" -> n * 3600
             "d" -> n * 86_400
@@ -219,7 +219,7 @@ object ChatCommands {
                         if (reason.isNotEmpty()) put("reason", reason)
                     })
                 })
-                if (duration != null) "$target ist für ${human(duration)} gesperrt." else "$target ist gebannt."
+                if (duration != null) "$target ist für ${durationText(duration)} gesperrt." else "$target ist gebannt."
             }
             "untimeout", "unban" -> {
                 Helix.call("DELETE", "moderation/bans", mod + ("user_id" to Helix.userId(target!!)))
@@ -240,7 +240,7 @@ object ChatCommands {
             }
             "slow" -> settings(mod, buildJsonObject { put("slow_mode", true); put("slow_mode_wait_time", (parseDuration(words.firstOrNull()) ?: 30).coerceIn(3, 120)) })
             "slowoff" -> settings(mod, buildJsonObject { put("slow_mode", false) })
-            "followers" -> settings(mod, buildJsonObject { put("follower_mode", true); put("follower_mode_duration", ((parseDuration(words.firstOrNull()) ?: 0) / 60).coerceIn(0, 129_600)) })
+            "followers" -> settings(mod, buildJsonObject { put("follower_mode", true); put("follower_mode_duration", ((parseDuration(words.firstOrNull(), unit = 'm') ?: 0) / 60).coerceIn(0, 129_600)) })
             "followersoff" -> settings(mod, buildJsonObject { put("follower_mode", false) })
             "subscribers" -> settings(mod, buildJsonObject { put("subscriber_mode", true) })
             "subscribersoff" -> settings(mod, buildJsonObject { put("subscriber_mode", false) })
@@ -320,13 +320,6 @@ object ChatCommands {
     fun unban(login: String) {
         run("unban", login)
     }
-
-    private fun human(secs: Int): String = when {
-        secs < 60 -> "$secs Sekunden"
-        secs < 3600 -> "${secs / 60} Minuten"
-        secs < 86_400 -> "${secs / 3600} Stunden"
-        else -> "${secs / 86_400} Tage"
-    }
 }
 
 /** Offizielle Twitch-API (api.twitch.tv/helix) mit dem angemeldeten Konto. */
@@ -361,7 +354,7 @@ object Helix {
                 r.code == 401 && message.contains("scope", true) ->
                     throw TwitchException("GX Tube fehlen dafür Rechte bei Twitch – Einstellungen → Twitch → abmelden und neu anmelden.", "scope", signIn = true)
                 r.code == 401 -> {
-                    TwitchApi.onUnauthorized()
+                    if (TwitchApi.onUnauthorized(account.first)) return@withContext call(method, path, query, body)
                     throw TwitchException("Twitch-Anmeldung abgelaufen", "401", signIn = true)
                 }
                 r.code == 403 -> throw TwitchException("Dafür fehlen dir in diesem Kanal die Rechte" + (message.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""))

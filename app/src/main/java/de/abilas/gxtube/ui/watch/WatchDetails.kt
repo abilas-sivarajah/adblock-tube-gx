@@ -113,6 +113,7 @@ import de.abilas.gxtube.ui.theme.Yt
 import de.abilas.gxtube.ui.plainText
 import de.abilas.gxtube.ui.toAnnotated
 import de.abilas.gxtube.util.Fmt
+import de.abilas.gxtube.util.catching
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -653,8 +654,10 @@ private fun DescriptionContent(n: NowPlaying, modifier: Modifier = Modifier) {
                     Text(text, color = Yt.colors.text, fontSize = 14.sp, lineHeight = 20.sp)
                 }
             }
-        } else {
+        } else if (n.loading) {
             LoadingBox()
+        } else {
+            Text("Keine Beschreibung verfügbar.", color = Yt.colors.textSecondary, fontSize = 14.sp)
         }
         val category = n.info?.category
         if (!category.isNullOrBlank()) {
@@ -737,10 +740,11 @@ class CommentsState(private val url: String, private val scope: CoroutineScope) 
             return
         }
         val page = c.replies ?: return
+        if (loadingReplies[c.id] == true) return
         loadingReplies[c.id] = true
         scope.launch {
-            val result: Paged<Comment>? = runCatching { YouTubeRepo.replies(url, page) }.getOrNull()
-            replies[c.id] = ReplyThread(result?.items.orEmpty(), result?.loadMore)
+            // Nicht geklappt: zugeklappt lassen – noch einmal tippen versucht es neu
+            catching { YouTubeRepo.replies(url, page) }.getOrNull()?.let { replies[c.id] = ReplyThread(it.items, it.loadMore) }
             loadingReplies.remove(c.id)
         }
     }
@@ -752,7 +756,7 @@ class CommentsState(private val url: String, private val scope: CoroutineScope) 
         if (loadingReplies[c.id] == true) return
         loadingReplies[c.id] = true
         scope.launch {
-            val next = runCatching { more() }.getOrNull()
+            val next = catching { more() }.getOrNull()
             if (next != null) {
                 val known = thread.items.map { it.id }.toHashSet()
                 replies[c.id] = ReplyThread(thread.items + next.items.filter { known.add(it.id) }, next.loadMore)

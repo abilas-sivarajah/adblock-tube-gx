@@ -27,6 +27,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 /** Ein Stück einer Chat-Nachricht: Text, Emote (Bild), Erwähnung (@name) oder Link. */
@@ -112,6 +113,9 @@ object TwitchChat {
     private const val MAX = 300
     private const val LINGER_MS = 30_000L
 
+    /** Mit Lebenszeichen: Eine still gestorbene Verbindung (Funkloch, WLAN-Wechsel) fällt sonst nie auf. */
+    private val client by lazy { Http.client.newBuilder().pingInterval(30, TimeUnit.SECONDS).build() }
+
     enum class State { CLOSED, CONNECTING, OPEN }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -161,33 +165,48 @@ object TwitchChat {
 
     /** Kanal betreten (bei gleichem Kanal und Zugang bleibt alles, wie es ist). */
     fun join(login: String) {
-        val l = login.lowercase()
-        val a = TwitchAccount.chatAuth()
         synchronized(lock) {
             lingerJob?.cancel()
             lingerJob = null
-            if (l == channel && a == auth && ws != null) return
-            val sameChannel = l == channel || l == _channel.value
-            disconnect()
-            channel = l
-            _channel.value = l
-            auth = a
-            backoff = 1000
-            generation++
-            if (!sameChannel) {
-                _messages.value = listOf(system("Willkommen im Chat von $l!"))
-                _room.value = ChatRoom()
-                _emotes.value = ChatEmotes()
-                _badges.value = emptyMap()
-                _me.value = null
-                roomId = null
-                synchronized(chatters) { chatters.clear() }
-            }
-            connect()
-            val gen = generation
-            // Verlauf auch beim Wiederkommen laden: füllt die Lücke, solange man weg war
-            scope.launch { loadExtras(l, gen, history = true) }
+            enter(login.lowercase())
         }
+    }
+
+    /** Verbinden (nur mit [lock]). */
+    private fun enter(l: String) {
+        val a = TwitchAccount.chatAuth()
+        if (l == channel && a == auth && ws != null) return
+        val sameChannel = l == channel || l == _channel.value
+        disconnect()
+        channel = l
+        _channel.value = l
+        useAuth(a)
+        backoff = 1000
+        generation++
+        if (!sameChannel) {
+            _messages.value = listOf(system("Willkommen im Chat von $l!"))
+            _room.value = ChatRoom()
+            _emotes.value = ChatEmotes()
+            _badges.value = emptyMap()
+            _me.value = null
+            // Der langsame Modus zählt je Kanal
+            _lastSent.value = 0
+            roomId = null
+            synchronized(chatters) { chatters.clear() }
+        }
+        connect()
+        val gen = generation
+        // Verlauf auch beim Wiederkommen laden: füllt die Lücke, solange man weg war
+        scope.launch { loadExtras(l, gen, history = true) }
+    }
+
+    /** Zugang wechseln: Rechte, Farbe und Emotes des vorigen Kontos gelten nicht mehr. */
+    private fun useAuth(a: Pair<String, String>?) {
+        if (a?.first != auth?.first) {
+            _me.value = null
+            _emotes.update { it.copy(twitch = emptyMap()) }
+        }
+        auth = a
     }
 
     /** Chat-Ansicht ist weg – Verbindung noch kurz halten (Drehen, Mini-Player), dann schließen. */
@@ -217,6 +236,7 @@ object TwitchChat {
         w?.close(1000, null)
         _state.value = State.CLOSED
         _canSend.value = false
+        synchronized(pendingSelf) { pendingSelf.clear() }
     }
 
     private fun connect() {
@@ -238,25 +258,41 @@ object TwitchChat {
                 text.split("\r\n").filter { it.isNotEmpty() }.forEach { runCatching { line(webSocket, it) }.onFailure { e -> Log.w(TAG, "Zeile: $it", e) } }
             }
 
+            // Twitch schließt: antworten – ohne das kommt onClosed nie und der Chat steht einfach
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = lost(webSocket)
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = lost(webSocket)
         }
-        ws = Http.client.newWebSocket(Request.Builder().url(URL).build(), listener)
+        ws = client.newWebSocket(Request.Builder().url(URL).build(), listener)
     }
 
     private fun lost(webSocket: WebSocket) {
+        val unsent: List<String>
         synchronized(lock) {
             if (webSocket !== ws) return
             ws = null
             _state.value = State.CLOSED
             _canSend.value = false
+            unsent = synchronized(pendingSelf) { pendingSelf.toList().also { pendingSelf.clear() } }
             // Neu verbinden, mit wachsender Pause
             reconnectJob = scope.launch {
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(30_000)
-                synchronized(lock) { if (channel != null && ws == null) connect() }
+                // Nach langer Zeit ist das Token abgelaufen – mit dem alten käme man nur noch zum Lesen hinein
+                TwitchAccount.ensureFresh()
+                synchronized(lock) {
+                    if (channel != null && ws == null) {
+                        useAuth(TwitchAccount.chatAuth())
+                        connect()
+                    }
+                }
             }
         }
+        // Von Twitch nicht mehr bestätigt: durchstreichen, statt so zu tun, als wären sie angekommen
+        unsent.forEach { markDeleted(it) }
     }
 
     /** Emotes, Abzeichen und (beim ersten Betreten) die letzten Nachrichten laden. */
@@ -288,6 +324,8 @@ object TwitchChat {
     }
 
     private suspend fun ensureEmotes(room: String, gen: Int) {
+        // Inzwischen ein anderer Kanal: seine Nummer nicht mit dieser überschreiben
+        if (gen != generation) return
         val needThirdParty = roomId != room || _emotes.value.thirdParty.isEmpty()
         roomId = room
         if (needThirdParty) {
@@ -310,7 +348,10 @@ object TwitchChat {
         val m = Irc.parse(raw)
         when (m.command) {
             "PING" -> webSocket.send("PONG :${m.text ?: "tmi.twitch.tv"}")
-            "RECONNECT" -> webSocket.close(1000, null)
+            "RECONNECT" -> {
+                webSocket.close(1000, null)
+                lost(webSocket)
+            }
             "JOIN" -> {
                 backoff = 1000
                 _state.value = State.OPEN
@@ -362,7 +403,7 @@ object TwitchChat {
                     val secs = m.tags["ban-duration"]?.toIntOrNull()
                     if (_me.value?.isMod == true || user == auth?.first) {
                         val who = if (user == auth?.first) "Du wurdest" else "$user wurde"
-                        add(system(if (secs != null) "$who für ${duration(secs)} gesperrt (Timeout)." else "$who dauerhaft gebannt."))
+                        add(system(if (secs != null) "$who für ${durationText(secs)} gesperrt (Timeout)." else "$who dauerhaft gebannt."))
                     }
                 }
             }
@@ -370,10 +411,21 @@ object TwitchChat {
             "NOTICE" -> {
                 val text = m.text.orEmpty()
                 if (Regex("authentication failed|improperly formatted auth|invalid nick", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
-                    add(system("Twitch hat die Anmeldung für den Chat abgelehnt – du liest weiter mit. Melde dich in den Einstellungen neu bei Twitch an."))
-                    TwitchAccount.markExpired()
                     val ch = channel
-                    scope.launch { if (ch != null) join(ch) }
+                    val a = auth
+                    scope.launch {
+                        // Meist ist nur das Token abgelaufen: erneuern und noch einmal hinein
+                        if (a != null) TwitchAccount.recover(a.second)
+                        if (TwitchAccount.state.value?.expired == true) {
+                            add(system("Twitch hat die Anmeldung für den Chat abgelehnt – du liest weiter mit. Melde dich in den Einstellungen neu bei Twitch an."))
+                        }
+                        synchronized(lock) { if (ch != null && ch == channel) enter(ch) }
+                        // Erneuern ging gerade nicht (kein Netz): später noch einmal
+                        if (webSocket === ws) {
+                            webSocket.close(1000, null)
+                            lost(webSocket)
+                        }
+                    }
                 } else {
                     // Eigene Nachricht abgelehnt (langsamer Modus, doppelt, gesperrt …): durchstreichen
                     if (m.tags["msg-id"].orEmpty().startsWith("msg_")) {
@@ -552,7 +604,7 @@ object TwitchChat {
         if (!_canSend.value) return false
         val left = cooldownLeft()
         if (left > 0) {
-            notice("Langsamer Modus: Du kannst in ${(left + 999) / 1000} Sekunden wieder schreiben.")
+            notice("Langsamer Modus: Du kannst in ${durationText(((left + 999) / 1000).toInt())} wieder schreiben.")
             return false
         }
         val body = if (action) "\u0001ACTION $msg\u0001" else msg
@@ -590,12 +642,16 @@ object TwitchChat {
     }
 
     internal fun currentChannel(): String? = channel
+}
 
-    private fun duration(secs: Int): String = when {
-        secs < 60 -> "$secs Sekunden"
-        secs < 3600 -> "${secs / 60} Minuten"
-        secs < 86_400 -> "${secs / 3600} Stunden"
-        else -> "${secs / 86_400} Tage"
+/** Dauer in Worten: "1 Minute", "10 Minuten", "2 Stunden". */
+internal fun durationText(secs: Int): String {
+    fun text(n: Int, one: String, many: String) = if (n == 1) "1 $one" else "$n $many"
+    return when {
+        secs < 60 -> text(secs, "Sekunde", "Sekunden")
+        secs < 3600 -> text(secs / 60, "Minute", "Minuten")
+        secs < 86_400 -> text(secs / 3600, "Stunde", "Stunden")
+        else -> text(secs / 86_400, "Tag", "Tage")
     }
 }
 
@@ -716,6 +772,19 @@ object Irc {
 
     private val LINK = Regex("^(https?://\\S+|(www\\.)?[a-z0-9-]+(\\.[a-z0-9-]+)*\\.(tv|com|de|net|org|gg|io|me|be|ly|at|ch|co|app|dev|eu|info|uk)(/\\S*)?)$", RegexOption.IGNORE_CASE)
     private val MENTION = Regex("^@[A-Za-z0-9_]{2,25}[.,!?:;]*$")
+    private val WORDS = Regex("(?<=\\s)|(?=\\s)")
+
+    /** Satzzeichen am Ende gehören nicht zum Link; eine Klammer nur dann nicht, wenn sie im Link keinen Anfang hat. */
+    internal fun trimLink(s: String): String {
+        var link = s
+        while (link.isNotEmpty()) {
+            val c = link.last()
+            val drop = c in ".,!?:;" || (c == ')' && link.count { it == ')' } > link.count { it == '(' })
+            if (!drop) break
+            link = link.dropLast(1)
+        }
+        return link
+    }
 
     /** Nachricht in Text, Emotes, Erwähnungen und Links zerlegen. [extra]: Name → Bild (7TV/BTTV/FFZ). */
     fun parts(text: String, emoteTag: String?, extra: Map<String, String>): List<ChatPart> {
@@ -728,7 +797,7 @@ object Irc {
         }
         fun pushText(s: String) {
             if (s.isEmpty()) return
-            for (piece in Regex("(?<=\\s)|(?=\\s)").split(s)) {
+            for (piece in WORDS.split(s)) {
                 if (piece.isEmpty()) continue
                 val url = extra[piece]
                 when {
@@ -738,8 +807,8 @@ object Irc {
                         out += ChatPart.Mention(name.removePrefix("@"))
                         if (name.length < piece.length) appendText(piece.substring(name.length))
                     }
-                    piece.length > 4 && LINK.matches(piece.trimEnd('.', ',', '!', '?', ':', ';', ')')) -> {
-                        val link = piece.trimEnd('.', ',', '!', '?', ':', ';', ')')
+                    piece.length > 4 && LINK.matches(trimLink(piece)) -> {
+                        val link = trimLink(piece)
                         out += ChatPart.Link(link)
                         if (link.length < piece.length) appendText(piece.substring(link.length))
                     }
@@ -792,13 +861,36 @@ object TwitchBadges {
 /** Emotes von 7TV, BTTV und FFZ (global und für den Kanal). */
 object ThirdPartyEmotes {
     private val json = Json { ignoreUnknownKeys = true }
-    private val cache = ConcurrentHashMap<String, Map<String, String>>()
 
+    /** [until]: Fehlte ein Dienst, gilt das Ergebnis nur kurz. */
+    private class Entry(val map: Map<String, String>, val until: Long)
+
+    private val cache = ConcurrentHashMap<String, Entry>()
+
+    /** null = Dienst nicht erreichbar; ein leeres Objekt, wenn er den Kanal nicht kennt (404). */
     private fun get(url: String): JsonElement? = runCatching {
         Http.client.newCall(Request.Builder().url(url).build()).execute().use { r ->
-            if (r.isSuccessful) json.parseToJsonElement(r.body.string()) else null
+            when {
+                r.isSuccessful -> json.parseToJsonElement(r.body.string())
+                r.code == 404 -> JsonObject(emptyMap())
+                else -> null
+            }
         }
     }.getOrNull()
+
+    /** Aus dem Speicher oder von allen drei Diensten – ohne Netz wird nichts gemerkt. */
+    private fun cached(key: String, ffzUrl: String, bttvUrl: String, seventvUrl: String, read: (MutableMap<String, String>, JsonElement?, JsonElement?, JsonElement?) -> Unit): Map<String, String> {
+        val now = System.currentTimeMillis()
+        cache[key]?.takeIf { it.until > now }?.let { return it.map }
+        val answers = listOf(get(ffzUrl), get(bttvUrl), get(seventvUrl))
+        val map = HashMap<String, String>()
+        read(map, answers[0], answers[1], answers[2])
+        when {
+            answers.all { it != null } -> cache[key] = Entry(map, Long.MAX_VALUE)
+            answers.any { it != null } -> cache[key] = Entry(map, now + 5 * 60_000)
+        }
+        return map
+    }
 
     private val JsonElement?.obj get() = this as? JsonObject
     private val JsonElement?.arr get() = this as? JsonArray
@@ -834,23 +926,28 @@ object ThirdPartyEmotes {
         }
     }
 
-    private fun global(): Map<String, String> = cache.getOrPut("global") {
-        val map = HashMap<String, String>()
-        ffz(map, get("https://api.frankerfacez.com/v1/set/global").obj?.get("sets"))
-        bttv(map, get("https://api.betterttv.net/3/cached/emotes/global"))
-        seventv(map, get("https://7tv.io/v3/emote-sets/global").obj?.get("emotes"))
-        map
+    private fun global(): Map<String, String> = cached(
+        "global",
+        "https://api.frankerfacez.com/v1/set/global",
+        "https://api.betterttv.net/3/cached/emotes/global",
+        "https://7tv.io/v3/emote-sets/global",
+    ) { map, f, b, s ->
+        ffz(map, f.obj?.get("sets"))
+        bttv(map, b)
+        seventv(map, s.obj?.get("emotes"))
     }
 
     /** (Kanal, global) */
     fun load(roomId: String): Pair<Map<String, String>, Map<String, String>> {
-        val room = cache.getOrPut(roomId) {
-            val map = HashMap<String, String>()
-            ffz(map, get("https://api.frankerfacez.com/v1/room/id/$roomId").obj?.get("sets"))
-            val b = get("https://api.betterttv.net/3/cached/users/twitch/$roomId").obj
-            bttv(map, JsonArray(b?.get("channelEmotes").arr.orEmpty() + b?.get("sharedEmotes").arr.orEmpty()))
-            seventv(map, get("https://7tv.io/v3/users/twitch/$roomId").obj?.get("emote_set").obj?.get("emotes"))
-            map
+        val room = cached(
+            roomId,
+            "https://api.frankerfacez.com/v1/room/id/$roomId",
+            "https://api.betterttv.net/3/cached/users/twitch/$roomId",
+            "https://7tv.io/v3/users/twitch/$roomId",
+        ) { map, f, b, s ->
+            ffz(map, f.obj?.get("sets"))
+            bttv(map, JsonArray(b.obj?.get("channelEmotes").arr.orEmpty() + b.obj?.get("sharedEmotes").arr.orEmpty()))
+            seventv(map, s.obj?.get("emote_set").obj?.get("emotes"))
         }
         return room to global()
     }

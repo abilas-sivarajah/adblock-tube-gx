@@ -2,6 +2,7 @@ package de.abilas.gxtube.data
 
 import android.content.Context
 import android.util.Log
+import de.abilas.gxtube.util.isOffline
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -93,14 +94,19 @@ object SubscriptionFeed {
      */
     private suspend fun loadChannel(url: String, name: String, budget: java.util.concurrent.atomic.AtomicInteger): List<VideoItem>? {
         if (System.currentTimeMillis() > rssOffUntil) {
+            var offline = false
             val rss = runCatching { YouTubeRepo.feed(url) }
-                .onFailure { Log.w(TAG, "Feed von $name fehlgeschlagen: $it") }
+                .onFailure {
+                    Log.w(TAG, "Feed von $name fehlgeschlagen: $it")
+                    offline = isOffline(it)
+                }
                 .getOrNull()
             if (rss != null) {
                 rssFailures.set(0)
                 return rss
             }
-            if (rssFailures.incrementAndGet() >= 3) rssOffUntil = System.currentTimeMillis() + 60 * 60 * 1000L
+            // Ohne Netz gehen alle Feeds nicht – das heißt nicht, dass YouTube sie abgeschaltet hat
+            if (!offline && rssFailures.incrementAndGet() >= 3) rssOffUntil = System.currentTimeMillis() + 60 * 60 * 1000L
         }
         if (budget.getAndDecrement() <= 0) return null
         return runCatching { YouTubeRepo.channelVideos(url) }
@@ -127,7 +133,8 @@ object SubscriptionFeed {
             val semaphore = Semaphore(6)
             val fallbackBudget = java.util.concurrent.atomic.AtomicInteger(FALLBACK_PER_REFRESH)
             // Bisherige Videos je Kanal: falls weder RSS noch Ersatz gehen, bleiben sie stehen
-            val previous = current.items.groupBy { it.channelUrl }
+            val previous = current.items.groupBy { channelKey(it.channelUrl) }
+            val loaded = java.util.concurrent.atomic.AtomicInteger(0)
             val results = coroutineScope {
                 subs.map { sub ->
                     async {
@@ -141,7 +148,8 @@ object SubscriptionFeed {
                                     )
                                 }
                             _state.update { s -> s.copy(done = s.done + 1, failed = s.failed + if (r == null) 1 else 0) }
-                            r ?: previous[sub.url]
+                            if (r != null) loaded.incrementAndGet()
+                            r ?: previous[channelKey(sub.url)]
                         }
                     }
                 }.awaitAll()
@@ -150,6 +158,11 @@ object SubscriptionFeed {
                 .distinctBy { it.id }
                 .sortedByDescending { it.uploadedAt ?: 0L }
                 .take(800)
+            if (loaded.get() == 0) {
+                // Kein einziger Kanal ging (kein Netz): Das ist kein neuer Stand – beim nächsten Mal gleich wieder versuchen
+                _state.update { it.copy(items = items, loading = false) }
+                return
+            }
             val now = System.currentTimeMillis()
             _state.update { it.copy(items = items, loading = false, updatedAt = now) }
             builtFor = keys
@@ -190,8 +203,8 @@ object HomeFeed {
         val watched = lib.history.map { it.video.id }.toSet()
         val skip = watched + lib.hidden
 
-        val gaming = async { runCatching { YouTubeRepo.kiosk(Kiosk.GAMING) }.getOrNull() }
-        val music = async { runCatching { YouTubeRepo.kiosk(Kiosk.MUSIC) }.getOrNull() }
+        val gaming = async { runCatching { YouTubeRepo.kiosk(Kiosk.GAMING) } }
+        val music = async { runCatching { YouTubeRepo.kiosk(Kiosk.MUSIC) } }
 
         val weekAgo = System.currentTimeMillis() - 7L * 86_400_000
         val fromSubs = SubscriptionFeed.state.value.items
@@ -204,14 +217,19 @@ object HomeFeed {
             .shuffled()
             .take(60)
 
-        val g = gaming.await()
-        val m = music.await()
+        val gamingResult = gaming.await()
+        val musicResult = music.await()
+        val g = gamingResult.getOrNull()
+        val m = musicResult.getOrNull()
         val trending = interleave(listOf(g?.items.orEmpty(), m?.items.orEmpty()))
             .filter { it.id !in skip }
 
         val items = interleave(listOf(related, fromSubs, trending), weights = listOf(2, 1, 1))
             .filterNot { it.isShort }
             .distinctBy { it.id }
+
+        // Gar nichts und beide Trends gescheitert: den Grund zeigen (z. B. kein Netz) statt einer leeren Seite
+        if (items.isEmpty() && g == null && m == null) (gamingResult.exceptionOrNull() ?: musicResult.exceptionOrNull())?.let { throw it }
 
         Paged(items, moreTrending(g, m, skip + items.map { it.id }))
     }
@@ -222,14 +240,19 @@ object HomeFeed {
         if (la == null && lb == null) return null
         return suspend {
             coroutineScope {
-                val na = async { la?.let { runCatching { it() }.getOrNull() } }
-                val nb = async { lb?.let { runCatching { it() }.getOrNull() } }
-                val pa = na.await()
-                val pb = nb.await()
+                val na = async { la?.let { runCatching { it() } } }
+                val nb = async { lb?.let { runCatching { it() } } }
+                val ra = na.await()
+                val rb = nb.await()
+                val pa = ra?.getOrNull()
+                val pb = rb?.getOrNull()
+                // Beide gescheitert: die Liste versucht es später noch einmal
+                if (pa == null && pb == null) (ra?.exceptionOrNull() ?: rb?.exceptionOrNull())?.let { throw it }
                 val items = interleave(listOf(pa?.items.orEmpty(), pb?.items.orEmpty()))
                     .filter { it.id !in skip && !it.isShort }
                     .distinctBy { it.id }
-                Paged(items, moreTrending(pa, pb, skip + items.map { it.id }))
+                // Eine gescheitert: deren Seite beim nächsten Mal noch einmal holen
+                Paged(items, moreTrending(if (ra?.isFailure == true) a else pa, if (rb?.isFailure == true) b else pb, skip + items.map { it.id }))
             }
         }
     }
@@ -276,7 +299,9 @@ object ShortsFeed {
     }
 
     suspend fun refresh() = mutex.withLock {
-        _items.value = batch(emptySet())
+        // Nichts bekommen (kein Netz): die alten behalten
+        batch(emptySet()).takeIf { it.isNotEmpty() }?.let { _items.value = it }
+        Unit
     }
 
     private suspend fun batch(exclude: Set<String>): List<VideoItem> = coroutineScope {

@@ -48,29 +48,40 @@ object DeArrow {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pending = LinkedHashSet<String>()
+    /** Wird gerade abgefragt. */
+    private var asking = emptySet<String>()
     private var flushJob: Job? = null
 
     fun request(id: String) {
         if (!Library.settings.dearrow || !VIDEO_ID.matches(id)) return
         synchronized(this) {
-            if (id in _branding.value || !pending.add(id)) return
-            if (flushJob?.isActive != true) {
-                flushJob = scope.launch {
-                    delay(80)
-                    flush()
-                }
+            if (id in _branding.value || id in asking || !pending.add(id)) return
+            if (flushJob == null) flushJob = scope.launch { flushAll() }
+        }
+    }
+
+    /** So lange abfragen, bis nichts mehr wartet – auch das, was während einer Abfrage dazukommt. */
+    private suspend fun flushAll() {
+        while (true) {
+            delay(80)
+            val ids = synchronized(this) {
+                asking = pending.toSet()
+                pending.clear()
+                if (asking.isEmpty()) flushJob = null
+                asking
             }
+            if (ids.isEmpty()) return
+            runCatching { flush(ids.toList()) }
         }
     }
 
     /** Nach dem Ausschalten: Gemerktes vergessen. */
     fun clear() {
+        synchronized(this) { pending.clear() }
         _branding.value = emptyMap()
     }
 
-    private suspend fun flush() {
-        val ids = synchronized(this) { pending.toList().also { pending.clear() } }
-        if (ids.isEmpty()) return
+    private suspend fun flush(ids: List<String>) {
         val byPrefix = ids.groupBy { sha256(it).take(4) }
         val semaphore = Semaphore(6)
         val results = coroutineScope {
@@ -103,8 +114,9 @@ object DeArrow {
         }
     }
 
-    /** Ein führendes ">" heißt bei DeArrow nur "nicht automatisch formatieren". */
-    fun cleanTitle(title: String): String = title.replace(Regex("^>\\s*"), "").replace(Regex("\\s+"), " ").trim()
+    /** Ein ">" vor einem Wort heißt bei DeArrow nur "nicht automatisch formatieren" ("A > B" bleibt). */
+    fun cleanTitle(title: String): String =
+        title.replace(Regex("^>\\s*"), "").replace(Regex("(\\s)>(?=\\S)"), "$1").replace(Regex("\\s+"), " ").trim()
 
     /** Bester Titel und bestes Vorschaubild (nur von der Community, nicht das Original). */
     internal fun parse(entry: JsonElement?, videoId: String): Branding? {

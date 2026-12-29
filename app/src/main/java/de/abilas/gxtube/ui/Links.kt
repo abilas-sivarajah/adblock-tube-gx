@@ -13,6 +13,7 @@ import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.fromHtml
 import androidx.compose.ui.platform.LocalContext
 import de.abilas.gxtube.data.VideoItem
+import de.abilas.gxtube.data.isYouTubeUrl
 import de.abilas.gxtube.data.startSecondsOf
 import de.abilas.gxtube.data.videoIdOf
 import de.abilas.gxtube.player.PlayerController
@@ -24,15 +25,17 @@ import org.schabi.newpipe.extractor.stream.Description
  * (Zeitstempel springen im laufenden Video), alles andere öffnet den Browser.
  */
 fun openLink(context: Context, nav: AppNav?, url: String) {
-    val id = videoIdOf(url)
+    // Nur YouTube: "/embed/…" oder "?v=…" gibt es auch auf anderen Seiten
+    val youtube = isYouTubeUrl(url)
+    val id = if (youtube) videoIdOf(url) else null
     val seconds = startSecondsOf(url)
     val current = PlayerController.now.value?.video?.id
     when {
         id != null && id == current && seconds != null -> PlayerController.seekTo(seconds * 1000)
         id != null -> PlayerController.play(VideoItem(id = id, title = ""), startMs = seconds?.times(1000))
-        nav != null && (url.contains("youtube.com/@") || url.contains("youtube.com/channel/") ||
-            url.contains("youtube.com/c/")) -> nav.openChannel(url)
-        nav != null && url.contains("youtube.com/playlist") -> nav.openPlaylist(url)
+        nav != null && youtube && (url.contains("youtube.com/@") || url.contains("youtube.com/channel/") ||
+            url.contains("youtube.com/c/") || url.contains("youtube.com/user/")) -> nav.openChannel(url)
+        nav != null && youtube && url.contains("youtube.com/playlist") -> nav.openPlaylist(url)
         else -> runCatching {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }

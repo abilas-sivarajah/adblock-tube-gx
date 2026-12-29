@@ -40,8 +40,9 @@ class OnlineSmokeTest {
     fun youtubeIsReachable() = runBlocking {
         Kiosk.entries.forEach { k ->
             report("Kiosk ${k.label}") {
-                val page = runBlocking { YouTubeRepo.kiosk(k) }
-                "${page.items.size} Videos, erstes: ${page.items.firstOrNull()?.title}"
+                val page = runBlocking { YouTubeRepo.category(k) }
+                check(page.items.isNotEmpty()) { "Bereich ${k.label} ist leer" }
+                "${page.items.size} Videos: ${page.items.take(5).map { it.title }}"
             }
         }
         var firstVideoUrl: String? = null

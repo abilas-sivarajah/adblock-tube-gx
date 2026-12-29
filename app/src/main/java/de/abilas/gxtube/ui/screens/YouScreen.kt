@@ -68,6 +68,7 @@ import de.abilas.gxtube.ui.components.Avatar
 import de.abilas.gxtube.ui.components.PillButton
 import de.abilas.gxtube.ui.components.PrimaryPill
 import de.abilas.gxtube.util.Fmt
+import de.abilas.gxtube.util.catching
 import de.abilas.gxtube.BuildConfig
 import de.abilas.gxtube.data.Library
 import de.abilas.gxtube.data.SubscriptionFeed
@@ -97,7 +98,7 @@ fun YouScreen() {
         if (uri == null) return@rememberLauncherForActivityResult
         importing = true
         scope.launch {
-            val result = runCatching {
+            val result = catching {
                 val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                     ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
                 val subs = withContext(Dispatchers.IO) {
@@ -118,7 +119,7 @@ fun YouScreen() {
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            val ok = runCatching {
+            val ok = catching {
                 withContext(Dispatchers.IO) {
                     context.contentResolver.openOutputStream(uri)!!.use {
                         it.write(YouTubeRepo.exportSubscriptionsJson(Library.data.value.subscriptions).toByteArray())
@@ -188,10 +189,10 @@ fun YouScreen() {
                 } else {
                     PillButton("Abos abgleichen", Icons.Outlined.Refresh, {
                         scope.launch {
-                            val r = runCatching { Sync.importSubscriptions() }
+                            val r = catching { Sync.importSubscriptions() }
                             Toast.makeText(
                                 context,
-                                r.fold({ "$it neue Abos aus dem Konto übernommen" }, { "Abgleich fehlgeschlagen: ${it.message}" }),
+                                r.fold({ "$it neue Abos aus dem Konto übernommen" }, { "Abgleich fehlgeschlagen: ${YouTubeRepo.errorText(it)}" }),
                                 Toast.LENGTH_LONG,
                             ).show()
                             if ((r.getOrNull() ?: 0) > 0) SubscriptionFeed.refresh(force = true)

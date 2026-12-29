@@ -149,6 +149,8 @@ class ChannelViewModel(private val url: String) : ViewModel() {
                     if (m != ChannelMeta()) meta = m
                     if (tabKey != null && s.size > 1) sorts[tabKey] = s
                 }
+                // Nicht geklappt: beim nächsten Öffnen des Tabs noch einmal versuchen
+                .onFailure { extrasRequested.remove(tabKey ?: "") }
         }
     }
 

@@ -72,24 +72,29 @@ object TwitchFollows {
                 _sync.value = SyncState(count = list.size)
             }.onFailure {
                 Log.w(TAG, "Gefolgte nicht geladen", it)
-                _sync.value = SyncState(error = it.message ?: it.toString())
+                _sync.value = SyncState(error = twitchErrorText(it))
             }
         }
     }
 
-    fun merge(list: List<TwitchChannel>) {
+    /**
+     * Namen und Bilder auffrischen. [add]: fehlende Kanäle dazunehmen (nur beim Abgleich mit dem Konto) – sonst käme
+     * ein Kanal zurück, den man abwählt, während sein Live-Status noch lädt.
+     */
+    fun merge(list: List<TwitchChannel>, add: Boolean = true) {
         if (list.isEmpty()) return
-        Library.update { d ->
-            val known = d.twitchFollows.associateBy { it.login }.toMutableMap()
-            for (c in list) {
-                val old = known[c.login]
-                known[c.login] = old?.copy(name = c.name, avatar = c.avatar ?: old.avatar, userId = c.userId ?: old.userId)
-                    ?: TwitchFollow(c.login, c.userId, c.name, c.avatar)
-            }
-            // Reihenfolge: bisherige zuerst, neue dahinter
-            val order = d.twitchFollows.map { it.login } + list.map { it.login }
-            d.copy(twitchFollows = order.distinct().mapNotNull { known[it] })
+        Library.update { d -> d.copy(twitchFollows = merged(d.twitchFollows, list, add)) }
+    }
+
+    /** Reihenfolge: bisherige zuerst, neue dahinter. */
+    internal fun merged(current: List<TwitchFollow>, list: List<TwitchChannel>, add: Boolean): List<TwitchFollow> {
+        val fresh = list.associateBy { it.login }
+        val old = current.map { f ->
+            fresh[f.login]?.let { c -> f.copy(name = c.name, avatar = c.avatar ?: f.avatar, userId = c.userId ?: f.userId) } ?: f
         }
+        if (!add) return old
+        val known = current.mapTo(HashSet()) { it.login }
+        return old + list.filter { known.add(it.login) }.map { TwitchFollow(it.login, it.userId, it.name, it.avatar) }
     }
 
     /** Gefolgte mit Live-Status: live zuerst (nach Zuschauern), dann der Rest. */
@@ -97,7 +102,7 @@ object TwitchFollows {
         val follows = Library.data.value.twitchFollows
         if (follows.isEmpty()) return emptyList()
         val byLogin = TwitchApi.users(follows.map { it.login }).associateBy { it.login }
-        merge(byLogin.values.toList())
+        merge(byLogin.values.toList(), add = false)
         return follows.map { f -> byLogin[f.login] ?: TwitchChannel(f.login, f.userId, f.name, f.avatar) }
             .sortedByDescending { it.live?.viewCount ?: -1 }
     }

@@ -531,11 +531,18 @@ object StreamResolver {
         .setLiveConfiguration(MediaItem.LiveConfiguration.Builder().setTargetOffsetMs(10_000).build())
         .build()
 
+    /** Name im Zwischenspeicher – mit Tonspur: Alle Sprachen haben dieselbe Format-Nummer, sonst käme die falsche. */
+    internal fun cacheKey(videoId: String, stream: Stream): String {
+        val audio = stream as? AudioStream
+        val track = audio?.audioTrackId?.let { "-$it" }.orEmpty()
+        return "$videoId-${stream.formatId}-${(stream as? VideoStream)?.itag ?: audio?.itag}$track"
+    }
+
     private fun sourceFor(context: Context, stream: Stream, info: StreamInfo, item: MediaItem): MediaSource {
         val itag = stream.itagItem
         val streamItem = item.buildUpon()
             .setUri(stream.content)
-            .setCustomCacheKey("${info.id}-${stream.formatId}-${(stream as? VideoStream)?.itag ?: (stream as? AudioStream)?.itag}")
+            .setCustomCacheKey(cacheKey(info.id, stream))
             .build()
         return when (stream.deliveryMethod) {
             DeliveryMethod.PROGRESSIVE_HTTP -> {

@@ -3,6 +3,7 @@ package de.abilas.gxtube.ui.twitch
 import de.abilas.gxtube.ui.components.videoCardPlaceholders
 import de.abilas.gxtube.ui.components.fullWidthItem
 import de.abilas.gxtube.ui.components.AdaptiveVideoGrid
+import android.util.Log
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -97,12 +98,14 @@ import de.abilas.gxtube.twitch.TwitchFollows
 import de.abilas.gxtube.twitch.TwitchGame
 import de.abilas.gxtube.twitch.TwitchSearch
 import de.abilas.gxtube.twitch.TwitchSuggestion
+import de.abilas.gxtube.twitch.twitchErrorText
 import de.abilas.gxtube.ui.LocalNav
 import de.abilas.gxtube.ui.components.AppTopBar
 import de.abilas.gxtube.ui.components.Avatar
 import de.abilas.gxtube.ui.components.BackTopBar
 import de.abilas.gxtube.ui.components.Chip
 import de.abilas.gxtube.ui.components.CollapsingHeaderLayout
+import de.abilas.gxtube.ui.components.EMPTY_PAGES
 import de.abilas.gxtube.ui.components.EmptyBox
 import de.abilas.gxtube.ui.components.ErrorBox
 import de.abilas.gxtube.ui.components.LoadMoreEffect
@@ -111,8 +114,10 @@ import de.abilas.gxtube.ui.components.PrimaryPill
 import de.abilas.gxtube.ui.components.SectionHeader
 import de.abilas.gxtube.ui.components.VideoCard
 import de.abilas.gxtube.ui.components.VideoRow
+import de.abilas.gxtube.ui.components.retryPause
 import de.abilas.gxtube.ui.theme.Yt
 import de.abilas.gxtube.util.Fmt
+import de.abilas.gxtube.util.catching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -120,8 +125,6 @@ import kotlinx.coroutines.launch
 
 /** Twitch-Lila */
 val TwitchPurple = Color(0xFF9147FF)
-
-private fun errorText(t: Throwable) = t.message ?: "Twitch ist gerade nicht erreichbar"
 
 /** Seite mit Laden, Fehler und Nachladen (Cursor von Twitch). */
 class TwitchList(private val scope: kotlinx.coroutines.CoroutineScope) {
@@ -132,14 +135,18 @@ class TwitchList(private val scope: kotlinx.coroutines.CoroutineScope) {
     var next by mutableStateOf<String?>(null)
     private var more: (suspend (String) -> Pair<List<VideoItem>, String?>)? = null
     private var job: Job? = null
+    private var failures = 0
 
     fun start(pull: Boolean = false, first: suspend () -> Pair<List<VideoItem>, String?>, more: suspend (String) -> Pair<List<VideoItem>, String?>) {
         this.more = more
         job?.cancel()
+        // Nicht mit dem Cursor der vorigen Liste (z. B. andere Sprache) weiterblättern
+        next = null
+        failures = 0
+        loading = true
+        refreshing = pull
+        error = null
         job = scope.launch {
-            loading = true
-            refreshing = pull
-            error = null
             try {
                 val (list, n) = first()
                 items = list.distinctBy { it.id }
@@ -147,34 +154,40 @@ class TwitchList(private val scope: kotlinx.coroutines.CoroutineScope) {
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                error = errorText(t)
-                // Nicht mit dem Cursor der vorigen Liste (z. B. andere Sprache) weiterblättern
-                next = null
-            } finally {
-                loading = false
-                refreshing = false
+                error = twitchErrorText(t)
             }
+            // Nicht in "finally": abgebrochen wird nur für ein neues Laden – und das läuft dann schon
+            loading = false
+            refreshing = false
         }
     }
 
     fun loadMore() {
-        val cursor = next ?: return
+        var cursor = next ?: return
         val m = more ?: return
         if (loading) return
+        loading = true
         job = scope.launch {
-            loading = true
             try {
-                val (list, n) = m(cursor)
-                val known = items.map { it.id }.toHashSet()
-                items = items + list.filter { known.add(it.id) }
-                next = n
+                if (failures > 0) delay(retryPause(failures))
+                // Bringt eine Seite nichts Neues, gleich die nächste holen – aber nicht endlos
+                for (round in 1..EMPTY_PAGES) {
+                    val (list, n) = m(cursor)
+                    val known = items.map { it.id }.toHashSet()
+                    val fresh = list.filter { known.add(it.id) }
+                    items = items + fresh
+                    failures = 0
+                    next = n.takeIf { it != cursor && (fresh.isNotEmpty() || round < EMPTY_PAGES) }
+                    if (fresh.isNotEmpty()) break
+                    cursor = next ?: break
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
-                next = null
-            } finally {
-                loading = false
+                // Kurz kein Netz: die Seite später noch einmal versuchen
+                failures++
             }
+            loading = false
         }
     }
 }
@@ -520,18 +533,22 @@ class TwitchFollowingViewModel : ViewModel() {
     var error by mutableStateOf<String?>(null)
         private set
 
+    private var job: Job? = null
+
     init {
         TwitchFollows.syncFromAccount()
         load()
     }
 
     fun load() {
-        viewModelScope.launch {
-            loading = true
-            error = null
-            runCatching { TwitchFollows.withLiveStatus() }
+        // Eine ältere, langsamere Antwort soll die neue nicht überschreiben
+        job?.cancel()
+        loading = true
+        error = null
+        job = viewModelScope.launch {
+            catching { TwitchFollows.withLiveStatus() }
                 .onSuccess { channels = it }
-                .onFailure { error = errorText(it) }
+                .onFailure { error = twitchErrorText(it) }
             loading = false
         }
         loadFavorites()
@@ -707,9 +724,9 @@ class TwitchSearchViewModel(initial: String) : ViewModel() {
         result = null
         channels = emptyList()
         next = null
+        loading = true
+        error = null
         job = viewModelScope.launch {
-            loading = true
-            error = null
             try {
                 val r = TwitchApi.search(q)
                 result = r
@@ -720,10 +737,10 @@ class TwitchSearchViewModel(initial: String) : ViewModel() {
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                error = errorText(t)
-            } finally {
-                loading = false
+                error = twitchErrorText(t)
             }
+            // Nicht in "finally": abgebrochen wird nur für eine neue Suche – und die läuft dann schon
+            loading = false
         }
     }
 
@@ -736,8 +753,8 @@ class TwitchSearchViewModel(initial: String) : ViewModel() {
         val cursor = next ?: return
         val q = submitted ?: return
         if (moreJob?.isActive == true) return
+        loadingMore = true
         moreJob = viewModelScope.launch {
-            loadingMore = true
             try {
                 val page = TwitchApi.searchChannels(q, cursor)
                 val have = channels.map { it.login }.toSet()
@@ -747,11 +764,10 @@ class TwitchSearchViewModel(initial: String) : ViewModel() {
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                // Twitch will gerade nicht: keine weiteren Seiten anbieten, die Ergebnisse bleiben stehen
-                next = null
-            } finally {
-                loadingMore = false
+                // Twitch will gerade nicht: Ergebnisse und Knopf bleiben stehen – noch einmal tippen versucht es neu
+                Log.w("TwitchSearch", "Weitere Kanäle nicht geladen", t)
             }
+            loadingMore = false
         }
     }
 

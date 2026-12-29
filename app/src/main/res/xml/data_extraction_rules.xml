@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Anmeldungen (YouTube, Twitch) bleiben auf diesem Handy: nicht in die Google-Sicherung und nicht aufs neue Handy.
+     Abos, Verlauf und Einstellungen werden weiter gesichert. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="account.json" />
+        <exclude domain="file" path="twitch-account.json" />
+        <exclude domain="file" path="cast.json" />
+        <exclude domain="root" path="app_webview" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="account.json" />
+        <exclude domain="file" path="twitch-account.json" />
+        <exclude domain="file" path="cast.json" />
+        <exclude domain="root" path="app_webview" />
+    </device-transfer>
+</data-extraction-rules>

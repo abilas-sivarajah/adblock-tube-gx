@@ -51,7 +51,6 @@ import androidx.compose.runtime.Composable
 import de.abilas.gxtube.data.DeArrow
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -86,7 +85,6 @@ import de.abilas.gxtube.ui.theme.VideoTitleStyle
 import de.abilas.gxtube.ui.theme.Yt
 import de.abilas.gxtube.ui.theme.YtColors
 import de.abilas.gxtube.util.Fmt
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 
 /** Wie weit ein Video schon geschaut wurde (0..1) – für den roten Balken unter dem Vorschaubild. */
@@ -742,21 +740,21 @@ fun SectionHeader(title: String, modifier: Modifier = Modifier, action: String? 
 
 // ---------------------------------------------------------------- Nachladen beim Scrollen
 
+/**
+ * Länge der Liste, wenn ihr Ende fast erreicht ist, sonst -1. Mit der Länge, damit auch dann weitergeladen wird, wenn
+ * die neue Seite kurz war (oder ausgeblendete Videos enthielt) und man noch immer am Ende steht – früher blieb die
+ * Liste dort hängen, bis man hoch und wieder herunter scrollte.
+ */
+internal fun nearEnd(lastVisible: Int?, total: Int, threshold: Int): Int =
+    if (total > 0 && (lastVisible ?: 0) >= total - threshold) total else -1
+
 @Composable
 fun LoadMoreEffect(state: LazyListState, enabled: Boolean, threshold: Int = 6, onLoadMore: () -> Unit) {
     val current by rememberUpdatedState(onLoadMore)
-    val shouldLoad by remember(state) {
-        derivedStateOf {
-            val info = state.layoutInfo
-            val last = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-            info.totalItemsCount > 0 && last >= info.totalItemsCount - threshold
-        }
-    }
     LaunchedEffect(state, enabled) {
         if (!enabled) return@LaunchedEffect
-        snapshotFlow { shouldLoad }
-            .distinctUntilChanged()
-            .filter { it }
+        snapshotFlow { state.layoutInfo.let { nearEnd(it.visibleItemsInfo.lastOrNull()?.index, it.totalItemsCount, threshold) } }
+            .filter { it >= 0 }
             .collect { current() }
     }
 }
@@ -764,18 +762,10 @@ fun LoadMoreEffect(state: LazyListState, enabled: Boolean, threshold: Int = 6, o
 @Composable
 fun LoadMoreEffect(state: LazyGridState, enabled: Boolean, threshold: Int = 6, onLoadMore: () -> Unit) {
     val current by rememberUpdatedState(onLoadMore)
-    val shouldLoad by remember(state) {
-        derivedStateOf {
-            val info = state.layoutInfo
-            val last = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-            info.totalItemsCount > 0 && last >= info.totalItemsCount - threshold
-        }
-    }
     LaunchedEffect(state, enabled) {
         if (!enabled) return@LaunchedEffect
-        snapshotFlow { shouldLoad }
-            .distinctUntilChanged()
-            .filter { it }
+        snapshotFlow { state.layoutInfo.let { nearEnd(it.visibleItemsInfo.lastOrNull()?.index, it.totalItemsCount, threshold) } }
+            .filter { it >= 0 }
             .collect { current() }
     }
 }

@@ -86,7 +86,11 @@ sealed interface ListEntry {
     }
 }
 
-private val VIDEO_ID = Regex("""(?:[?&]v=|youtu\.be/|/shorts/|/embed/|/live/|/v/)([A-Za-z0-9_-]{11})""")
+private val VIDEO_ID = Regex("""(?:[?&]v=|youtu\.be/|/shorts/|/embed/|/live/|/v/)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])""")
+private val YOUTUBE_HOST = Regex("""^https?://(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be|youtube-nocookie\.com)(?=[/?#:]|$)""", RegexOption.IGNORE_CASE)
+
+/** Führt der Link zu YouTube? ("?v=" oder "/embed/" gibt es auch auf anderen Seiten.) */
+fun isYouTubeUrl(url: String): Boolean = YOUTUBE_HOST.containsMatchIn(url)
 private val CHANNEL_ID = Regex("""/channel/(UC[A-Za-z0-9_-]{22})""")
 
 private val TIME_PARAM = Regex("""[?&#](?:t|start|time_continue)=(\d+h)?(\d+m)?(\d+)?s?(?=[&#]|$)""")

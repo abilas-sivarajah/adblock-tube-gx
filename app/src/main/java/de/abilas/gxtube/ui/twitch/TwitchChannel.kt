@@ -79,6 +79,7 @@ import de.abilas.gxtube.twitch.TwitchChannel
 import de.abilas.gxtube.twitch.TwitchPanel
 import de.abilas.gxtube.twitch.TwitchScheduleItem
 import de.abilas.gxtube.twitch.TwitchVideoType
+import de.abilas.gxtube.twitch.twitchErrorText
 import de.abilas.gxtube.ui.LocalNav
 import de.abilas.gxtube.ui.components.Avatar
 import de.abilas.gxtube.ui.components.BackTopBar
@@ -95,6 +96,7 @@ import de.abilas.gxtube.ui.components.shimmer
 import de.abilas.gxtube.ui.shareText
 import de.abilas.gxtube.ui.theme.Yt
 import de.abilas.gxtube.util.Fmt
+import de.abilas.gxtube.util.catching
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -130,35 +132,38 @@ class TwitchChannelViewModel(private val login: String) : ViewModel() {
         loadAbout()
     }
 
-    /** Kanal mit laufendem Stream und den neuesten Videos (eine Abfrage). */
-    fun load() {
-        val all = TwitchList(viewModelScope)
-        videoLists[TwitchVideoType.ALL] = all
-        all.start(
-            first = {
-                val p = TwitchApi.channelPage(login)
-                channel = p.channel
-                p.videos.items to p.videos.next
-            },
-            more = { cursor -> TwitchApi.channelPage(login, cursor).videos.let { it.items to it.next } },
-        )
-    }
-
-    fun videos(type: TwitchVideoType): TwitchList = videoLists.getOrPut(type) {
-        TwitchList(viewModelScope).also { l ->
-            l.start(
+    /** Videos eines Filters (neu) laden; bei "Alle" kommt der Kanal mit laufendem Stream gleich mit (eine Abfrage). */
+    fun load(type: TwitchVideoType = TwitchVideoType.ALL) {
+        // Immer dieselbe Liste: eine neue bekäme die Oberfläche nicht mit
+        val list = videoLists.getOrPut(type) { TwitchList(viewModelScope) }
+        if (type == TwitchVideoType.ALL) {
+            list.start(
+                first = {
+                    val p = TwitchApi.channelPage(login)
+                    channel = p.channel
+                    p.videos.items to p.videos.next
+                },
+                more = { cursor -> TwitchApi.channelPage(login, cursor).videos.let { it.items to it.next } },
+            )
+        } else {
+            list.start(
                 first = { TwitchApi.channelVideos(login, type).let { it.items to it.next } },
                 more = { cursor -> TwitchApi.channelVideos(login, type, cursor).let { it.items to it.next } },
             )
         }
     }
 
+    fun videos(type: TwitchVideoType): TwitchList {
+        if (type !in videoLists) load(type)
+        return videoLists.getValue(type)
+    }
+
     fun loadAbout() {
         aboutError = null
         viewModelScope.launch {
-            runCatching { TwitchApi.about(login) }
+            catching { TwitchApi.about(login) }
                 .onSuccess { about = it }
-                .onFailure { aboutError = it.message ?: "Infos konnten nicht geladen werden" }
+                .onFailure { aboutError = twitchErrorText(it) }
         }
     }
 
@@ -168,9 +173,9 @@ class TwitchChannelViewModel(private val login: String) : ViewModel() {
         clipsError = null
         clipsJob?.cancel()
         clipsJob = viewModelScope.launch {
-            runCatching { TwitchApi.clips(login, p) }
+            catching { TwitchApi.clips(login, p) }
                 .onSuccess { clips = it }
-                .onFailure { clipsError = it.message ?: "Clips konnten nicht geladen werden" }
+                .onFailure { clipsError = twitchErrorText(it) }
         }
     }
 }
@@ -349,7 +354,7 @@ private fun VideosPage(vm: TwitchChannelViewModel, c: TwitchChannel) {
         }
         when {
             list.items.isEmpty() && list.loading -> items(6, key = { "ph-$it" }) { VideoRowPlaceholder() }
-            list.items.isEmpty() && list.error != null -> item(key = "error") { ErrorBox(list.error.orEmpty(), onRetry = { vm.load() }) }
+            list.items.isEmpty() && list.error != null -> item(key = "error") { ErrorBox(list.error.orEmpty(), onRetry = { vm.load(vm.videoType) }) }
             list.items.isEmpty() -> item(key = "empty") {
                 ErrorBox(
                     when (vm.videoType) {
@@ -600,14 +605,15 @@ private fun PanelCard(p: TwitchPanel) {
 
 private val MD_LINK = Regex("""\[([^\]\n]{1,200})]\((https?://[^\s)]+)\)""")
 private val BARE_LINK = Regex("""https?://[^\s<>()"']+""")
-private val MD_MARKS = Regex("""\*\*|__|^#{1,6}\s+""", RegexOption.MULTILINE)
+/** Zeichen für fett und Überschriften – Adressen stehen mit im Muster, damit "__" darin bleibt (twitch.tv/foo__bar). */
+private val MD_MARKS = Regex("""https?://[^\s<>()"'*]+|\*\*|(?<!\w)__|__(?!\w)|^#{1,6}\s+""", RegexOption.MULTILINE)
 
 /**
  * Panel- und Bio-Text sind Markdown: Links als [Text](Adresse) und nackte Adressen werden antippbar,
  * Fett-/Überschrift-Zeichen fallen weg.
  */
 internal fun linkified(text: String, linkColor: Color): AnnotatedString {
-    val clean = MD_MARKS.replace(text, "")
+    val clean = MD_MARKS.replace(text) { m -> m.value.takeIf { it.startsWith("http") }.orEmpty() }
     data class Hit(val range: IntRange, val label: String, val url: String)
     val hits = (MD_LINK.findAll(clean).map { Hit(it.range, it.groupValues[1], it.groupValues[2]) } +
         BARE_LINK.findAll(clean).map { Hit(it.range, it.value, it.value.trimEnd('.', ',', '!', '?')) })

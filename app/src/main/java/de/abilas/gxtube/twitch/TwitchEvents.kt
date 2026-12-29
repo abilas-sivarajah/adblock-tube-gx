@@ -479,6 +479,11 @@ object TwitchEvents {
                     .onFailure { Log.w(TAG, "Nachricht: ${text.take(200)}", it) }
             }
 
+            // Twitch schließt: antworten – ohne das kommt onClosed nie und es wird nie neu verbunden
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = lost(webSocket, opened = true)
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = lost(webSocket, opened = response?.code == 101)
         }

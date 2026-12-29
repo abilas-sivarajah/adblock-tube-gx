@@ -14,6 +14,50 @@ data class ReplayMessage(val offset: Int, val message: ChatMessage)
 /** Eine Seite Chat-Wiedergabe; [next]: weiter mit diesem Cursor. */
 data class ReplayPage(val messages: List<ReplayMessage>, val next: String?)
 
+/** Geladenes Stück der Chat-Wiedergabe – entscheidet, wann neu geladen werden muss. */
+class ReplayBuffer {
+    val messages = ArrayList<ReplayMessage>()
+    var cursor: String? = null
+    /** Ab dieser Sekunde ist alles geladen. */
+    var start = 0
+        private set
+    /** Wann zuletzt ab einer Stelle geladen wurde (ms); null = noch nie. */
+    private var loadedAt: Long? = null
+
+    /**
+     * Neu laden? Nur nach einem Sprung. Ein leeres Ergebnis (ruhige Stelle, Ende des Chats) bleibt gültig – früher
+     * wurde dort bei jedem Schritt neu gefragt. Hinter dem Ende höchstens einmal pro Minute: Läuft der Stream noch,
+     * kommt dort etwas dazu.
+     */
+    fun needsLoad(pos: Int, now: Long): Boolean {
+        val at = loadedAt ?: return true
+        if (pos < start - 2) return true
+        val last = messages.lastOrNull()?.offset ?: start
+        return pos > last + 90 && (cursor != null || now - at > 60_000)
+    }
+
+    /** Ergebnis für die Stelle [pos], geladen ab [from]. */
+    fun load(page: ReplayPage, from: Int, pos: Int, now: Long) {
+        // Hinter der letzten Nachricht kam auch jetzt nichts dazu: das Gezeigte stehen lassen
+        val atEnd = loadedAt != null && cursor == null && pos >= start - 2
+        loadedAt = now
+        if (atEnd && page.messages.isEmpty()) return
+        messages.clear()
+        messages += page.messages
+        cursor = page.next
+        start = from
+    }
+
+    /** Nachrichten weit hinter der Stelle vergessen. */
+    fun trim(pos: Int, max: Int = 3000) {
+        if (messages.size <= max) return
+        val keep = messages.filter { it.offset >= pos - 600 }
+        messages.clear()
+        messages += keep
+        start = keep.firstOrNull()?.offset ?: pos
+    }
+}
+
 /** Chat-Wiedergabe bei vergangenen Streams (wie auf twitch.tv), über Twitchs GraphQL. */
 object TwitchChatReplay {
     private const val QUERY = "query(\$id: ID!, \$offset: Int, \$cursor: Cursor) { video(id: \$id) { comments(contentOffsetSeconds: \$offset, after: \$cursor) {" +

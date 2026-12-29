@@ -83,7 +83,7 @@ class HomeViewModel : ViewModel() {
         category = kiosk
         list.start {
             when {
-                kiosk != null -> YouTubeRepo.kiosk(kiosk)
+                kiosk != null -> YouTubeRepo.category(kiosk)
                 // Angemeldet: deine echte YouTube-Startseite, sonst die eigene Mischung
                 Account.loggedIn -> runCatching { Account.home() }
                     .getOrNull()?.takeIf { it.items.isNotEmpty() } ?: HomeFeed.mixed()

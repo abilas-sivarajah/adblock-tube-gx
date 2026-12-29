@@ -260,6 +260,9 @@ fun SeekBar(
     var drag by remember { mutableStateOf<Float?>(null) }
     val currentDuration by rememberUpdatedState(duration)
     val currentChapters by rememberUpdatedState(chapters)
+    // Die Gesten unten bleiben bestehen, wenn sich das Video ändert – immer die aktuellen Funktionen rufen
+    val seek by rememberUpdatedState(onSeek)
+    val scrub by rememberUpdatedState(onScrub)
     val haptics = LocalHapticFeedback.current
     // Kapitel unter dem Finger – wechselt es beim Ziehen, rüttelt es kurz
     var dragChapter by remember { mutableIntStateOf(-1) }
@@ -280,7 +283,7 @@ fun SeekBar(
             .pointerInput(Unit) {
                 detectTapGestures { off ->
                     val d = currentDuration
-                    if (d > 0) onSeek((off.x / size.width * d).toLong())
+                    if (d > 0) seek((off.x / size.width * d).toLong())
                 }
             }
             .pointerInput(Unit) {
@@ -289,22 +292,22 @@ fun SeekBar(
                         drag = (off.x / size.width).coerceIn(0f, 1f)
                         dragChapter = -1
                         chapterTick(drag!!)
-                        onScrub((drag!! * currentDuration).toLong())
+                        scrub((drag!! * currentDuration).toLong())
                     },
                     onDragEnd = {
-                        drag?.let { onSeek((it * currentDuration).toLong()) }
+                        drag?.let { seek((it * currentDuration).toLong()) }
                         drag = null
-                        onScrub(null)
+                        scrub(null)
                     },
                     onDragCancel = {
                         drag = null
-                        onScrub(null)
+                        scrub(null)
                     },
                 ) { change, _ ->
                     change.consume()
                     drag = (change.position.x / size.width).coerceIn(0f, 1f)
                     chapterTick(drag!!)
-                    onScrub((drag!! * currentDuration).toLong())
+                    scrub((drag!! * currentDuration).toLong())
                 }
             },
     ) {

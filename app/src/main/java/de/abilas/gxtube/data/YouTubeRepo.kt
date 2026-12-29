@@ -2,6 +2,7 @@ package de.abilas.gxtube.data
 
 import android.util.Log
 import de.abilas.gxtube.player.StreamResolver
+import de.abilas.gxtube.twitch.TwitchException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -83,12 +84,12 @@ enum class SearchFilter(val label: String, val filter: String) {
 }
 
 /** Startseiten-Kategorien (YouTube-"Trends" pro Bereich). */
-enum class Kiosk(val id: String, val label: String) {
-    MUSIC("trending_music", "Musik"),
-    GAMING("trending_gaming", "Gaming"),
-    LIVE("live", "Live"),
-    MOVIES("trending_movies_and_shows", "Filme & Trailer"),
-    PODCASTS("trending_podcasts_episodes", "Podcasts"),
+enum class Kiosk(val id: String, val label: String, /** Suche, falls YouTube die Trends nicht herausgibt */ val search: String) {
+    MUSIC("trending_music", "Musik", "official music video"),
+    GAMING("trending_gaming", "Gaming", "Gaming deutsch"),
+    LIVE("live", "Live", "Livestream deutsch"),
+    MOVIES("trending_movies_and_shows", "Filme & Trailer", "Trailer deutsch"),
+    PODCASTS("trending_podcasts_episodes", "Podcasts", "Podcast deutsch"),
 }
 
 /** Alle Abfragen an YouTube – direkt über NewPipe Extractor, ohne Werbedaten. */
@@ -144,6 +145,21 @@ object YouTubeRepo {
             KioskInfo.getMoreItems(service, url, page)
         }
     }
+
+    /**
+     * Trends eines Bereichs der Startseite. Gibt YouTube sie nicht heraus (seit 12/2026: Musik sowie Filme & Trailer,
+     * HTTP 403 – NewPipe meldet dann nur eine leere Liste), stattdessen passende Videos aus der Suche.
+     */
+    suspend fun category(kiosk: Kiosk): Paged<VideoItem> {
+        kiosk(kiosk).let { if (it.items.isNotEmpty()) return it }
+        val year = java.time.LocalDate.now().year
+        return videosOnly(search("${kiosk.search} $year", SearchFilter.VIDEOS).second)
+    }
+
+    private fun videosOnly(page: Paged<ListEntry>): Paged<VideoItem> = Paged(
+        page.items.mapNotNull { (it as? ListEntry.Video)?.video },
+        page.loadMore?.let { more -> suspend { videosOnly(more()) } },
+    )
 
     // ---------------------------------------------------------------- Suche
 
@@ -493,7 +509,7 @@ object YouTubeRepo {
                 '"' -> append("\\\"")
                 '\\' -> append("\\\\")
                 '\n' -> append("\\n")
-                else -> append(c)
+                else -> if (c < ' ') append("\\u%04x".format(c.code)) else append(c)
             }
         }
         append('"')
@@ -534,6 +550,8 @@ object YouTubeRepo {
         }
         is StreamInfo.StreamExtractException, is StreamResolver.NoPlayableStreamsException ->
             "YouTube hat für dieses Video gerade keine abspielbaren Streams geschickt. Bitte erneut versuchen."
+        // Eigene Meldungen vor der allgemeinen: beide sind auch eine IOException
+        is TwitchException, is AccountException -> t.message.orEmpty()
         is IOException -> "Keine Verbindung zu YouTube. Bitte Internet prüfen."
         else -> t.cause?.takeIf { it !== t }?.let { errorText(it) }
             ?: ("Fehler: " + (t.message ?: t.javaClass.simpleName))

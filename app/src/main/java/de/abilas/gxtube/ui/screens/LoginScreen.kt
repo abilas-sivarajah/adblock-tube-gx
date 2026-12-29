@@ -32,6 +32,7 @@ import de.abilas.gxtube.ui.LocalNav
 import de.abilas.gxtube.ui.components.BackTopBar
 import de.abilas.gxtube.ui.theme.Yt
 import de.abilas.gxtube.ui.theme.YtColors
+import de.abilas.gxtube.util.catching
 import kotlinx.coroutines.launch
 
 private const val LOGIN_URL =
@@ -92,7 +93,8 @@ fun LoginScreen() {
                                 cookies.flush()
                                 busy = true
                                 scope.launch {
-                                    runCatching {
+                                    // Seite schon verlassen: nichts mehr melden und vor allem nicht noch einmal zurückgehen
+                                    catching {
                                         Account.login(all)
                                         Sync.importSubscriptions()
                                     }.onSuccess { added ->

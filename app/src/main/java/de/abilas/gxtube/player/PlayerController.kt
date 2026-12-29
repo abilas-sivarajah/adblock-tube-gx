@@ -54,7 +54,12 @@ import de.abilas.gxtube.twitch.LiveSpeedControl
 import de.abilas.gxtube.twitch.StallWatch
 import de.abilas.gxtube.twitch.TwitchAdState
 import de.abilas.gxtube.twitch.TwitchPlayer
+import de.abilas.gxtube.twitch.twitchErrorText
 import de.abilas.gxtube.twitch.TwitchWatchInfo
+import de.abilas.gxtube.ui.components.retryPause
+import de.abilas.gxtube.util.catching
+import de.abilas.gxtube.util.isOffline
+import de.abilas.gxtube.util.online
 import kotlinx.coroutines.async
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
@@ -73,6 +78,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -116,6 +122,8 @@ data class NowPlaying(
             val yt = info?.streamSegments.orEmpty()
                 .map { Chapter(it.title.orEmpty().trim(), it.startTimeSeconds * 1000L, it.previewUrl) }
                 .filter { it.title.isNotEmpty() }
+                // Die Startzeit ist in den Listen der Schlüssel – doppelte brächten sie zum Absturz
+                .distinctBy { it.startMs }
                 .sortedBy { it.startMs }
             return if (yt.size >= 2) yt else sponsor?.chapters.orEmpty()
         }
@@ -193,7 +201,12 @@ object PlayerController {
     private var manifestVideo: String? = null
 
     private val _speed = MutableStateFlow(1f)
+    /** Was gerade gilt. Shorts und Live-Streams fangen immer normal schnell an. */
     val speed: StateFlow<Float> = _speed.asStateFlow()
+    /** Für Videos gewählt – gilt auch für die nächsten. */
+    private var videoSpeed = 1f
+    /** "Video wiederholen" ist für dieses Video an – bleibt auch nach einem automatischen Neuladen. */
+    private var repeatVideo: String? = null
 
     private val _sleep = MutableStateFlow(SleepTimer())
     /** Schlaf-Timer (Zahnrad-Menü) */
@@ -209,6 +222,11 @@ object PlayerController {
     private var qualityJob: Job? = null
     /** App im Hintergrund (ohne Bild-im-Bild)? */
     private var appInBackground = false
+
+    /** Wartet nach einem Netzfehler auf das Netz (siehe [whenOnline]). */
+    private var onlineJob: Job? = null
+    private var offlineTries = 0
+    private var offlineAt = 0L
 
     /** Vorab geladene Stream-Infos (nächste Shorts, nächstes Video): Adresse → Abruf und Zeitpunkt. */
     private class Prefetch(val job: Deferred<StreamInfo>, val at: Long)
@@ -406,6 +424,8 @@ object PlayerController {
             return
         }
         saveProgress()
+        repeatVideo = null
+        onlineJob?.cancel()
         loadJob?.cancel()
         qualityJob?.cancel()
         tickerJob?.cancel()
@@ -429,6 +449,7 @@ object PlayerController {
 
     private fun load(video: VideoItem, startMs: Long?, shorts: Boolean, queue: List<VideoItem>, autoPlay: Boolean = true) {
         saveProgress()
+        onlineJob?.cancel()
         loadJob?.cancel()
         // Ein noch laufender Qualitätswechsel würde sonst den Stream des alten Videos einsetzen
         qualityJob?.cancel()
@@ -444,7 +465,8 @@ object PlayerController {
         sourceIsManifest = false
         player.stop()
         player.clearMediaItems()
-        player.repeatMode = if (shorts) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        if (repeatVideo != video.id) repeatVideo = null
+        player.repeatMode = if (shorts || repeatVideo != null) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         val queueIndex = queue.indexOfFirst { it.id == video.id }
         _now.value = NowPlaying(video = video, queue = queue, queueIndex = queueIndex)
         // Qualitätswahl von Twitch, Untertitel und Tonspur des vorigen Videos gelten nicht für das nächste
@@ -504,10 +526,9 @@ object PlayerController {
                 else player.setMediaSource(resolved.source, resume)
                 applyCaptionSelection(caption)
                 applyAudioSelection()
-                player.setPlaybackSpeed(if (shorts) 1f else _speed.value)
+                startSpeed(normal = shorts || live)
                 player.prepare()
-                // App inzwischen im Hintergrund und Hintergrundwiedergabe aus: nicht von selbst losspielen
-                player.playWhenReady = autoPlay && !(appInBackground && !Library.settings.backgroundPlay)
+                player.playWhenReady = autoPlay && mayPlay()
 
                 val aspect = if (resolved.width > 0 && resolved.height > 0) {
                     resolved.width.toFloat() / resolved.height
@@ -549,6 +570,7 @@ object PlayerController {
             } catch (t: Throwable) {
                 Log.e(TAG, "Video konnte nicht geladen werden", t)
                 _now.update { n -> n?.copy(loading = false, error = YouTubeRepo.errorText(t)) }
+                if (isOffline(t)) whenOnline(video.id) { load(video, startMs, shorts, queue, autoPlay) }
             }
         }
     }
@@ -648,9 +670,9 @@ object PlayerController {
             if (!p.clip) setTwitchQuality(0) // automatisch, höchstens wie eingestellt
             val resume = if (p.isLive) 0L else startMs ?: resumePosition(enriched.id, enriched.durationSec * 1000)
             if (p.isLive) player.setMediaSource(source, true) else player.setMediaSource(source, resume)
-            player.setPlaybackSpeed(if (p.isLive) 1f else _speed.value)
+            startSpeed(normal = p.isLive)
             player.prepare()
-            player.playWhenReady = autoPlay
+            player.playWhenReady = autoPlay && mayPlay()
             _now.value = NowPlaying(
                 video = enriched,
                 loading = false,
@@ -680,8 +702,18 @@ object PlayerController {
             throw e
         } catch (t: Throwable) {
             Log.e(TAG, "Twitch-Stream konnte nicht geladen werden", t)
-            _now.update { n -> n?.copy(loading = false, error = t.message ?: "Stream konnte nicht geladen werden") }
+            _now.update { n -> n?.copy(loading = false, error = twitchErrorText(t)) }
+            if (isOffline(t)) whenOnline(video.id) { load(video, startMs, shorts = false, queue = queue, autoPlay = autoPlay) }
         }
+    }
+
+    /** App inzwischen im Hintergrund und Hintergrundwiedergabe aus: nicht von selbst losspielen. */
+    private fun mayPlay() = !appInBackground || Library.settings.backgroundPlay
+
+    /** Geschwindigkeit für ein neu geladenes Video. */
+    private fun startSpeed(normal: Boolean) {
+        _speed.value = if (normal) 1f else videoSpeed
+        player.setPlaybackSpeed(_speed.value)
     }
 
     /**
@@ -763,8 +795,16 @@ object PlayerController {
             Cast.setSpeed(value)
             return
         }
+        // Im Live-Stream (zurückgespult) nur für diesen Stream – das nächste Video behält seine
+        if (_now.value?.isLive != true && _mode.value != PlayerMode.SHORTS) videoSpeed = value
         _speed.value = value
         player.setPlaybackSpeed(value)
+    }
+
+    /** "Video wiederholen" für das laufende Video. */
+    fun setRepeat(on: Boolean) {
+        repeatVideo = if (on) _now.value?.video?.id else null
+        player.repeatMode = if (on) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
     }
 
     /** Uhr des Schlaf-Timers: läuft auch weiter, wenn die Uhrzeit umgestellt wird. */
@@ -797,7 +837,7 @@ object PlayerController {
     fun sleepAtEnd() {
         sleepJob?.cancel()
         // In der Endlosschleife gäbe es kein Ende
-        player.repeatMode = Player.REPEAT_MODE_OFF
+        setRepeat(false)
         _sleep.value = SleepTimer(atEnd = true)
     }
 
@@ -1081,9 +1121,41 @@ object PlayerController {
             n.video.isTwitch && http?.responseCode == 404 && n.isLive -> "${n.video.channelName.ifBlank { "Der Kanal" }} ist gerade nicht live."
             http != null -> "${if (n.video.isTwitch) "Twitch" else "YouTube"} hat den Stream abgelehnt (HTTP ${http.responseCode})."
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED -> "Keine Internetverbindung."
+            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "Zeitüberschreitung – bitte Internetverbindung prüfen."
             else -> "Wiedergabefehler: ${error.errorCodeName}"
         }
         _now.update { it?.copy(error = text) }
+        val offline = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+        if (offline) {
+            whenOnline(n.video.id) {
+                // Nur den Player weiterladen lassen: Seite, Chat und Pause bleiben, wie sie sind
+                _now.update { it?.copy(error = null) }
+                if (n.isLive) player.seekToDefaultPosition()
+                player.prepare()
+            }
+        }
+    }
+
+    /**
+     * Das Netz war weg: Sobald es wieder da ist, geht es mit [resume] von selbst weiter – früher stand der Fehler da,
+     * bis jemand „Erneut versuchen“ tippte. Klappt es trotz Netz nicht, mit wachsender Pause ein paarmal wieder.
+     */
+    private fun whenOnline(videoId: String, resume: () -> Unit) {
+        val since = SystemClock.elapsedRealtime()
+        offlineTries = if (since - offlineAt > 120_000) 1 else offlineTries + 1
+        offlineAt = since
+        if (offlineTries > 8) return
+        onlineJob?.cancel()
+        onlineJob = scope.launch {
+            delay(retryPause(offlineTries))
+            val cm = app.getSystemService<ConnectivityManager>() ?: return@launch
+            catching { cm.online().first { it } }.onFailure { Log.w(TAG, "Netz nicht beobachtbar", it) }.getOrNull() ?: return@launch
+            // Lange her und das Handy steckt in der Tasche: nicht plötzlich losspielen
+            if (appInBackground && SystemClock.elapsedRealtime() - since > 10 * 60_000) return@launch
+            val n = _now.value
+            if (n?.video?.id == videoId && n.error != null && !_remote.value) resume()
+        }
     }
 
     // ------------------------------------------------------------ Hintergrund / Bild-im-Bild
@@ -1272,6 +1344,7 @@ object PlayerController {
 
     private fun stopLocal() {
         saveProgress()
+        onlineJob?.cancel()
         loadJob?.cancel()
         qualityJob?.cancel()
         tickerJob?.cancel()

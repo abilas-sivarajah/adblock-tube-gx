@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Wie data_extraction_rules.xml, für Android bis Version 11 -->
+<full-backup-content>
+    <exclude domain="file" path="account.json" />
+    <exclude domain="file" path="twitch-account.json" />
+    <exclude domain="file" path="cast.json" />
+    <exclude domain="root" path="app_webview" />
+</full-backup-content>

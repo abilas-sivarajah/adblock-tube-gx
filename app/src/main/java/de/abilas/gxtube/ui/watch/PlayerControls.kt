@@ -196,6 +196,8 @@ fun PlayerControls(
             if (fullscreen) {
                 levels.resetBrightness()
                 PlayerZoom.value = false
+                // Gesperrt wird nur das Vollbild – der Knopf zum Entsperren soll danach nicht stehen bleiben
+                locked = false
             }
         }
     }
@@ -950,7 +952,8 @@ fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
                 }
                 items(now.options) { opt ->
                     SheetRow(
-                        icon = if (!now.autoQuality && opt.height == now.height) Icons.Filled.Check else null,
+                        // Bei Twitch steht "Automatisch" (Höhe 0) selbst mit in der Liste
+                        icon = if ((now.video.isTwitch || !now.autoQuality) && opt.height == now.height) Icons.Filled.Check else null,
                         text = opt.label,
                     ) {
                         PlayerController.setQuality(opt.height)
@@ -1086,8 +1089,11 @@ fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
                         ?: now.audioTracks.first()
                     SheetRow(Icons.Outlined.Audiotrack, "Tonspur", detail = current.label) { page = "audio" }
                 }
-                SheetRow(Icons.Outlined.Speed, "Wiedergabegeschwindigkeit", detail = if (speed == 1f) "Normal" else "${speed}×".replace('.', ',')) {
-                    page = "speed"
+                // Twitch live hat kein Zeitfenster – schneller als live geht nicht, langsamer reißt ab
+                if (!now.isLive || !now.video.isTwitch) {
+                    SheetRow(Icons.Outlined.Speed, "Wiedergabegeschwindigkeit", detail = if (speed == 1f) "Normal" else "${speed}×".replace('.', ',')) {
+                        page = "speed"
+                    }
                 }
                 SheetRow(Icons.Outlined.Bedtime, "Schlaf-Timer", detail = sleep.label(PlayerController.sleepClock())) { page = "sleep" }
                 // Ein Livestream hat kein Ende, das man wiederholen könnte
@@ -1096,7 +1102,7 @@ fun PlayerSettingsSheet(now: NowPlaying, onDismiss: () -> Unit) {
                         loop = !loop
                         // In der Endlosschleife kommt kein Ende – dann gilt „Am Ende des Videos“ nicht mehr
                         if (loop && sleep.atEnd) PlayerController.startSleepTimer(0)
-                        PlayerController.player.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+                        PlayerController.setRepeat(loop)
                     }
                 }
                 if (now.segments.isNotEmpty()) {

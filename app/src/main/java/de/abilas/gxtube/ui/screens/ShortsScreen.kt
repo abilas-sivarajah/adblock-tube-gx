@@ -107,7 +107,10 @@ fun ShortsScreen() {
     }
     LaunchedEffect(pager.settledPage, list) {
         val video = list.getOrNull(pager.settledPage) ?: return@LaunchedEffect
-        PlayerController.playShort(video)
+        // Kommen nur weitere Shorts dazu, läuft (oder pausiert) der aktuelle einfach weiter
+        val now = PlayerController.now.value
+        val running = PlayerController.mode.value == PlayerMode.SHORTS && now?.video?.id == video.id && now.error == null
+        if (!running) PlayerController.playShort(video)
         // Die nächsten zwei schon vorbereiten – beim Wischen starten sie dann sofort
         list.getOrNull(pager.settledPage + 1)?.let { PlayerController.prefetch(it) }
         list.getOrNull(pager.settledPage + 2)?.let { PlayerController.prefetch(it) }
@@ -135,7 +138,10 @@ fun ShortsScreen() {
                     Spacer(Modifier.height(12.dp))
                     IconButton(onClick = {
                         loadError = false
-                        scope.launch { runCatching { ShortsFeed.refresh() }.onFailure { loadError = true } }
+                        scope.launch {
+                            runCatching { ShortsFeed.refresh() }
+                            if (ShortsFeed.items.value.isEmpty()) loadError = true
+                        }
                     }) { Icon(Icons.Outlined.Refresh, "Erneut versuchen", tint = Color.White) }
                 } else {
                     CircularProgressIndicator(color = Color.White)

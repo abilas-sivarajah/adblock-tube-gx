@@ -14,6 +14,8 @@ import de.abilas.gxtube.data.Library
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,6 +24,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import java.io.File
+import java.io.IOException
 
 /**
  * Updates direkt in der App: prüft die neueste Version auf GitHub (Releases), lädt die APK
@@ -60,6 +63,14 @@ object Updater {
     private val _state = MutableStateFlow<State>(State.Idle)
     val state: StateFlow<State> = _state.asStateFlow()
 
+    /**
+     * Eigener Bereich: Prüfen und Laden laufen weiter, wenn die Oberfläche verschwindet (Bild-im-Bild, App verlassen).
+     * Früher brach der Download dann ab und "Update wird geladen" blieb für immer stehen.
+     */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var updateJob: Job? = null
+    private var checkJob: Job? = null
+
     /** Installierte Version, z. B. "0.1.7" */
     val currentVersion: String get() = BuildConfig.VERSION_NAME.substringBefore('-')
 
@@ -92,20 +103,26 @@ object Updater {
             if (!isNewer(release.version)) return@launch
             val snoozed = p.getString("snoozedVersion", null) == release.version &&
                 now - p.getLong("snoozedAt", 0) < SNOOZE_MS
-            if (!snoozed) _state.value = State.Available(release)
+            // Inzwischen von Hand geprüft oder schon am Laden: nicht dazwischenfunken
+            if (!snoozed && (_state.value is State.Idle || _state.value is State.UpToDate)) _state.value = State.Available(release)
         }
     }
 
     /** Knopf "Nach Updates suchen" in den Einstellungen. */
-    suspend fun checkNow() {
+    fun checkNow() {
+        if (checkJob?.isActive == true || updateJob?.isActive == true) return
         _state.value = State.Checking
-        _state.value = try {
-            val release = fetchLatest()
-            if (isNewer(release.version)) State.Available(release) else State.UpToDate
-        } catch (e: CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            State.Failed(null, "Update-Prüfung fehlgeschlagen: ${t.message ?: t.javaClass.simpleName}")
+        checkJob = scope.launch {
+            _state.value = try {
+                val release = fetchLatest()
+                if (isNewer(release.version)) State.Available(release) else State.UpToDate
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                State.Failed(null, "Update-Prüfung fehlgeschlagen: keine Verbindung zu GitHub")
+            } catch (t: Throwable) {
+                State.Failed(null, "Update-Prüfung fehlgeschlagen: ${t.message ?: t.javaClass.simpleName}")
+            }
         }
     }
 
@@ -155,8 +172,14 @@ object Updater {
         )
     }
 
-    suspend fun downloadAndInstall(context: Context, release: Release) {
+    /** Herunterladen und installieren – läuft weiter, auch wenn man die App verlässt. */
+    fun startUpdate(context: Context, release: Release) {
+        if (updateJob?.isActive == true) return
         val app = context.applicationContext
+        updateJob = scope.launch { downloadAndInstall(app, release) }
+    }
+
+    private suspend fun downloadAndInstall(app: Context, release: Release) {
         try {
             _state.value = State.Downloading(release, 0f)
             val file = download(app, release)
@@ -231,7 +254,8 @@ object Updater {
             else -> null
         }
         _state.value = when {
-            aborted && release != null -> State.Available(release)
+            // Selbst abgebrochen: noch einmal anbieten bzw. (Hinweis schon geschlossen) nichts weiter sagen
+            aborted -> release?.let { State.Available(it) } ?: State.Idle
             else -> State.Failed(release, message)
         }
     }
