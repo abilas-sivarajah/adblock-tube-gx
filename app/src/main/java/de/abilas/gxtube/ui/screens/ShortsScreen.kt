@@ -79,6 +79,7 @@ import de.abilas.gxtube.ui.watch.CommentsSheet
 import de.abilas.gxtube.ui.watch.PlayerSurface
 import de.abilas.gxtube.ui.watch.rememberPlayerState
 import de.abilas.gxtube.ui.components.Avatar
+import de.abilas.gxtube.ui.components.originalTitle
 import de.abilas.gxtube.util.Fmt
 import kotlinx.coroutines.launch
 
@@ -352,7 +353,7 @@ private fun ShortPage(video: VideoItem, current: Boolean) {
             }
             Spacer(Modifier.height(10.dp))
             Text(
-                shown.title,
+                originalTitle(shown),
                 color = Color.White,
                 fontSize = 14.sp,
                 maxLines = 2,

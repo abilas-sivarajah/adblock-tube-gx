@@ -107,6 +107,7 @@ import de.abilas.gxtube.ui.components.SubscribeButton
 import de.abilas.gxtube.ui.components.VerifiedIcon
 import de.abilas.gxtube.ui.components.VideoCard
 import de.abilas.gxtube.ui.components.brandedTitle
+import de.abilas.gxtube.ui.components.originalTitle
 import de.abilas.gxtube.ui.rememberLinkListener
 import de.abilas.gxtube.ui.shareText
 import de.abilas.gxtube.ui.theme.Yt
@@ -397,7 +398,7 @@ fun WatchDetails(n: NowPlaying, page: WatchPageState) {
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
-                                if (next != null) "Nächstes: ${next.title.ifBlank { "Video" }}" else if (remote) "Ende der Warteschlange" else "Ende der Playlist",
+                                if (next != null) "Nächstes: ${originalTitle(next).ifBlank { "Video" }}" else if (remote) "Ende der Warteschlange" else "Ende der Playlist",
                                 color = Yt.colors.text,
                                 fontSize = 14.sp,
                                 maxLines = 1,

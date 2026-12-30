@@ -241,7 +241,7 @@ fun SettingsScreen() {
 
             item { Header("Inhalte") }
             item { ChoiceRow("Land (Trends, Inhalte)", countries[s.country] ?: s.country) { dialog = "country" } }
-            item { ChoiceRow("Sprache (Datumsangaben, Titel)", languages[s.language] ?: s.language) { dialog = "language" } }
+            item { ChoiceRow("Sprache (Datumsangaben)", languages[s.language] ?: s.language) { dialog = "language" } }
             item {
                 SwitchRow(
                     "Shorts anzeigen",

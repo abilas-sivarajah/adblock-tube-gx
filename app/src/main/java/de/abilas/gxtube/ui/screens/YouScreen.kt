@@ -76,6 +76,7 @@ import de.abilas.gxtube.data.YouTubeRepo
 import de.abilas.gxtube.ui.LocalNav
 import de.abilas.gxtube.ui.components.SectionHeader
 import de.abilas.gxtube.ui.components.Thumbnail
+import de.abilas.gxtube.ui.components.originalTitle
 import de.abilas.gxtube.ui.theme.Yt
 import de.abilas.gxtube.ui.theme.YtColors
 import kotlinx.coroutines.Dispatchers
@@ -229,7 +230,7 @@ fun YouScreen() {
                             Thumbnail(h.video, Modifier.fillMaxWidth(), corner = 8.dp)
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                h.video.title,
+                                originalTitle(h.video),
                                 fontSize = 13.sp,
                                 lineHeight = 17.sp,
                                 color = Yt.colors.text,

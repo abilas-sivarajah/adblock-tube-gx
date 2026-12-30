@@ -39,6 +39,7 @@ import de.abilas.gxtube.cast.RemoteState
 import de.abilas.gxtube.data.Account
 import de.abilas.gxtube.data.Chapter
 import de.abilas.gxtube.data.Library
+import de.abilas.gxtube.data.OriginalTitles
 import de.abilas.gxtube.data.SponsorBlock
 import de.abilas.gxtube.data.SponsorInfo
 import de.abilas.gxtube.data.SponsorSegment
@@ -84,6 +85,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamType
 
@@ -143,6 +145,8 @@ object PlayerController {
     private const val PREFETCH_MAX = 3
     /** So lange vor dem Ende eines Videos wird das nächste vorbereitet. */
     private const val PREFETCH_BEFORE_END_MS = 25_000L
+    /** Länger wartet der Start eines Videos nicht auf den Originaltitel (für Verlauf und Benachrichtigung). */
+    private const val TITLE_WAIT_MS = 500L
 
     private lateinit var app: Application
     private val scope = MainScope()
@@ -499,6 +503,7 @@ object PlayerController {
         }
 
         loadJob = scope.launch {
+            val title = async { OriginalTitles.of(video.id) }
             // SponsorBlock gleich mit dem Stream anfragen (nicht erst danach) – sonst läuft ein Sponsor
             // ganz am Anfang des Videos schon, bevor die Abschnitte da sind
             val settings0 = Library.settings
@@ -511,7 +516,8 @@ object PlayerController {
                     Log.w(TAG, "Keine abspielbaren Streams für ${video.id}, frage YouTube erneut")
                     info = YouTubeRepo.stream(video.url)
                 }
-                val enriched = enrich(video, info)
+                // Meist längst da; auf einen langsamen Titel wartet das Video nicht
+                val enriched = enrich(video, info, withTimeoutOrNull(TITLE_WAIT_MS) { title.await() })
                 val related = YouTubeRepo.relatedOf(info)
                 val live = info.streamType == StreamType.LIVE_STREAM || info.streamType == StreamType.AUDIO_LIVE_STREAM
                 val item = mediaItem(enriched)
@@ -603,6 +609,7 @@ object PlayerController {
         val now = SystemClock.elapsedRealtime()
         prefetched.values.removeAll { now - it.at > PREFETCH_TTL_MS || (it.job.isCompleted && it.job.isFailed()) }
         if (prefetched.containsKey(video.url) || _now.value?.video?.url == video.url) return
+        OriginalTitles.request(video.id)
         prefetched[video.url] = Prefetch(scope.async { YouTubeRepo.stream(video.url) }, now)
         while (prefetched.size > PREFETCH_MAX) {
             val oldest = prefetched.keys.first()
@@ -637,8 +644,8 @@ object PlayerController {
         }
     }
 
-    private fun enrich(video: VideoItem, info: StreamInfo): VideoItem = video.copy(
-        title = info.name?.takeIf { it.isNotBlank() } ?: video.title,
+    private fun enrich(video: VideoItem, info: StreamInfo, originalTitle: String?): VideoItem = video.copy(
+        title = originalTitle ?: info.name?.takeIf { it.isNotBlank() } ?: video.title,
         channelName = info.uploaderName?.takeIf { it.isNotBlank() } ?: video.channelName,
         channelUrl = info.uploaderUrl ?: video.channelUrl,
         channelAvatar = info.uploaderAvatars.bestUrl(240) ?: video.channelAvatar,
@@ -1399,7 +1406,7 @@ object PlayerController {
         _remote.value = true
         val resume = startMs ?: resumePosition(video.id, video.durationSec * 1000).takeIf { it > 0 }
         _now.value = NowPlaying(video = video, loading = true, queue = queue, queueIndex = queue.indexOfFirst { it.id == video.id })
-        Cast.play(video, queue, resume)
+        Cast.play(video.copy(title = OriginalTitles.titles.value[video.id] ?: video.title), queue, resume)
         loadRemoteDetails(video, resume ?: 0)
         ensureService()
     }
@@ -1492,9 +1499,10 @@ object PlayerController {
             return
         }
         castDetailsJob = scope.launch {
+            val title = async { OriginalTitles.of(video.id) }
             try {
                 val info = streamInfo(video.url)
-                val enriched = enrich(video, info)
+                val enriched = enrich(video, info, withTimeoutOrNull(TITLE_WAIT_MS) { title.await() })
                 val related = YouTubeRepo.relatedOf(info)
                 val live = info.streamType == StreamType.LIVE_STREAM || info.streamType == StreamType.AUDIO_LIVE_STREAM
                 _now.update { n ->

@@ -46,6 +46,7 @@ Voraussetzung: Android 8.0 oder neuer.
 | **Live** | YouTube-Livestreams bis zu einer Stunde zurückspulen, **„● LIVE“** springt wieder an den Live-Rand, Qualität wählbar |
 | **Ambient-Modus** | Im dunklen Design leuchten die Farben des Videos weich unter dem Player – wie in der YouTube-App (abschaltbar unter Einstellungen → Design) |
 | **Community (freiwillig)** | **DeArrow**: Titel und Vorschaubilder ohne Clickbait. **Dislikes anzeigen** (Return YouTube Dislike). Beide unter Einstellungen → Community, standardmäßig aus |
+| **Originaltitel** | Videotitel stehen immer so da, wie der Kanal sie geschrieben hat – nicht in YouTubes Übersetzung |
 | **Suche** | Vorschläge, Suchverlauf, Filter (Videos, Kanäle, Playlists), „Meintest du …“ |
 | **Kanäle & Playlists** | Banner, @Name, Abonnenten und Videozahl, Abonnieren, wischbare Reiter (Videos, Shorts, Live, Playlists) mit Sortierung **Neueste / Beliebt / Älteste**, der Kopf klappt beim Scrollen ein. „Alle abspielen“, Zufallsmix |
 | **Du** | Verlauf mit rotem Fortschrittsbalken („Weiter ansehen“) und **Suche**, Später ansehen (mit „Gesehene entfernen“), Videos mit „Mag ich“ |
@@ -203,6 +204,7 @@ bedeutet einmal deinstallieren (vorher Abos exportieren).
 | Bilder | Coil 3 |
 | Werbung im Video | SponsorBlock-API (Abfrage über Hash-Präfix, die Video-ID bleibt privat), parallel zum Stream geladen; Überspringen über Player-Nachrichten genau am Abschnittsanfang |
 | Abos | RSS-Feeds der Kanäle; fallen sie aus, höchstens 25 Kanäle pro Aktualisierung über ihren Videos-Tab |
+| Titel | NewPipe fragt YouTube auf Englisch, Listen enthalten dann übersetzte Titel. Das Original kommt je Kachel aus YouTubes oEmbed-Auskunft, ohne Konto und Cookies (`data/OriginalTitles.kt`) |
 | Community | DeArrow (Titel über Hash-Präfix, Vorschaubilder vom DeArrow-Server) und Return YouTube Dislike – nur wenn eingeschaltet |
 | Twitch | GraphQL-Abfragen wie twitch.tv (ohne Konto mit der Kennung der Fernseher-App), HLS über `usher.ttvnw.net`. Werbeblocker `twitch/TwitchAdBlock.kt`: Kotlin-Fassung von `twitch_worker.js` aus AdBlock GX (Techniken nach [TTV-AB](https://github.com/GosuDRM/TTV-AB), MIT) – eine ExoPlayer-Datenquelle schreibt die Playlists um; werbefreier Proxy nur als Notlösung (nur Playlists mit Twitch-Adressen, ohne Anmeldung, Cookies und Geräte-IDs). Chat über IRC-WebSocket; Raid, Vorhersagen, Umfragen und angepinnte Nachricht über Twitchs Echtzeit-Dienst Hermes (ersatzweise PubSub, `twitch/TwitchEvents.kt`), ohne Anmeldung. Anmeldung per OAuth-Geräteanmeldung (twitch.tv/activate) |
 

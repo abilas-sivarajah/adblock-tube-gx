@@ -51,6 +51,7 @@ import androidx.compose.runtime.Composable
 import de.abilas.gxtube.data.DeArrow
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -76,6 +77,7 @@ import de.abilas.gxtube.cast.Cast
 import de.abilas.gxtube.cast.CastConnection
 import de.abilas.gxtube.data.ChannelRef
 import de.abilas.gxtube.data.Library
+import de.abilas.gxtube.data.OriginalTitles
 import de.abilas.gxtube.data.PlaylistRef
 import de.abilas.gxtube.data.VideoItem
 import de.abilas.gxtube.ui.LocalNav
@@ -85,7 +87,9 @@ import de.abilas.gxtube.ui.theme.VideoTitleStyle
 import de.abilas.gxtube.ui.theme.Yt
 import de.abilas.gxtube.ui.theme.YtColors
 import de.abilas.gxtube.util.Fmt
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
 
 /** Wie weit ein Video schon geschaut wurde (0..1) – für den roten Balken unter dem Vorschaubild. */
 val LocalWatchProgress = staticCompositionLocalOf<Map<String, Float>> { emptyMap() }
@@ -93,13 +97,28 @@ val LocalWatchProgress = staticCompositionLocalOf<Map<String, Float>> { emptyMap
 /** DeArrow-Ergebnisse (null: DeArrow aus). Dynamisch, damit nur die Kacheln neu zeichnen, die es lesen. */
 val LocalBranding = compositionLocalOf<Map<String, DeArrow.Branding?>?> { null }
 
-/** Titel eines Videos – mit DeArrow ohne Clickbait, wenn eingeschaltet und vorhanden. */
+/** Titel, wie der Kanal ihn geschrieben hat (YouTube schickt in Listen oft eine Übersetzung). */
+@Composable
+fun originalTitle(video: VideoItem): String {
+    if (video.isTwitch) return video.title
+    LaunchedEffect(video.id) { OriginalTitles.request(video.id) }
+    // key: beim nächsten Video neu anfangen, sonst stünde kurz noch der Titel des vorigen da
+    val title by key(video.id) {
+        // Nur auf diesen einen Titel hören, sonst zeichnet jeder neue alle Kacheln neu
+        remember { OriginalTitles.titles.map { it[video.id] }.distinctUntilChanged() }
+            .collectAsStateWithLifecycle(OriginalTitles.titles.value[video.id])
+    }
+    return title ?: video.title
+}
+
+/** Titel eines Videos – mit DeArrow ohne Clickbait, wenn eingeschaltet und vorhanden, sonst das Original. */
 @Composable
 fun brandedTitle(video: VideoItem): String {
-    val map = LocalBranding.current ?: return video.title
-    if (video.isTwitch) return video.title
+    val original = originalTitle(video)
+    val map = LocalBranding.current ?: return original
+    if (video.isTwitch) return original
     LaunchedEffect(video.id) { DeArrow.request(video.id) }
-    return map[video.id]?.title ?: video.title
+    return map[video.id]?.title ?: original
 }
 
 /** Vorschaubild von DeArrow (Bild an der von der Community gewählten Stelle) oder null. */
@@ -362,7 +381,7 @@ fun ShortCard(video: VideoItem, onClick: () -> Unit, modifier: Modifier = Modifi
                 .padding(8.dp),
         ) {
             Text(
-                video.title,
+                originalTitle(video),
                 color = Color.White,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
