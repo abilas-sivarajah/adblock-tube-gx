@@ -5,6 +5,7 @@ import org.schabi.newpipe.extractor.Image
 import org.schabi.newpipe.extractor.InfoItem
 import org.schabi.newpipe.extractor.channel.ChannelInfoItem
 import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem
+import org.schabi.newpipe.extractor.stream.ContentAvailability
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.StreamType
 
@@ -21,6 +22,8 @@ data class VideoItem(
     val uploadedAt: Long? = null,
     val uploadedText: String? = null,
     val isLive: Boolean = false,
+    /** Geplanter Livestream oder Premiere; [uploadedAt] ist dann (wenn bekannt) die geplante Zeit. Siehe [notStarted]. */
+    val isUpcoming: Boolean = false,
     val isShort: Boolean = false,
     val verified: Boolean = false,
     /** Twitch: Kategorie (Anzeige-Name) und ihr Name für die Kategorie-Seite */
@@ -44,6 +47,19 @@ data class VideoItem(
     val thumbnailOrDefault: String get() = thumbnail ?: if (id.startsWith("twitch:")) {
         "https://static-cdn.jtvnw.net/previews-ttv/live_user_${id.removePrefix("twitch:")}-640x360.jpg"
     } else "https://i.ytimg.com/vi/$id/hqdefault.jpg"
+
+    /** Platzhalter in Playlists für ein gelöschtes oder privates Video ("[Privates Video]", in der Sprache der Anfrage). */
+    val isPlaceholder: Boolean get() = title.startsWith("[") && title.endsWith("]") && channelName.isBlank() && durationSec <= 0 && !isLive && !isUpcoming
+
+    /** Geplant und noch nicht gestartet – abspielen geht noch nicht. */
+    val notStarted: Boolean get() = isUpcoming && (uploadedAt == null || uploadedAt > System.currentTimeMillis())
+
+    /**
+     * So, wie das Video in Verlauf, „Später ansehen“ und „Mag ich“ steht: „LIVE“ und die Zuschauer galten nur, als es
+     * dort hineinkam – früher stand noch Wochen später „LIVE“ daran.
+     */
+    fun asStored(): VideoItem =
+        if (isLive) copy(isLive = false, viewCount = -1, durationSec = -1) else if (isUpcoming && uploadedAt == null) copy(isUpcoming = false) else this
 
     /** Als Short markiert oder offensichtlich einer (#shorts im Titel, höchstens 3 Minuten) */
     val looksLikeShort: Boolean
@@ -121,6 +137,13 @@ fun channelKey(url: String?): String {
         ?: url.substringBefore('?').trimEnd('/').lowercase()
 }
 
+private val VIEWS_AS_DATE = Regex("""\d.*\b(?:views?|watching)\b""", RegexOption.IGNORE_CASE)
+
+private val CHANNEL_TAB = Regex("""(youtube\.com/(?:channel/|c/|user/|@)[^/?#]+)/(?:videos|shorts|streams|playlists|featured|live|community|about|podcasts|releases)/?(?=[?#]|$).*""", RegexOption.IGNORE_CASE)
+
+/** Adresse des Kanals selbst: In den Listen „Shorts“ und „Live“ hängt am Kanal noch der Tab ("…/UC…/streams"). */
+fun channelPage(url: String?): String? = url?.replace(CHANNEL_TAB, "$1")
+
 fun fixUrl(url: String?): String? = when {
     url.isNullOrBlank() -> null
     url.startsWith("//") -> "https:$url"
@@ -143,18 +166,21 @@ fun List<Image>?.bestUrl(maxWidth: Int = Int.MAX_VALUE): String? {
 fun StreamInfoItem.toVideoItem(): VideoItem? {
     val id = videoIdOf(url) ?: return null
     val live = streamType == StreamType.LIVE_STREAM || streamType == StreamType.AUDIO_LIVE_STREAM
+    val upcoming = contentAvailability == ContentAvailability.UPCOMING
     return VideoItem(
         id = id,
         title = name.orEmpty(),
         channelName = uploaderName.orEmpty(),
-        channelUrl = uploaderUrl,
+        channelUrl = channelPage(uploaderUrl),
         channelAvatar = uploaderAvatars.bestUrl(240),
         thumbnail = thumbnails.bestUrl() ?: "https://i.ytimg.com/vi/$id/hqdefault.jpg",
         durationSec = duration,
         viewCount = viewCount,
         uploadedAt = runCatching { uploadDate?.instant?.toEpochMilli() }.getOrNull(),
-        uploadedText = textualUploadDate,
+        // Karten offizieller Kanäle nennen kein Datum – NewPipe hält dann die Aufrufe dafür ("55m views")
+        uploadedText = textualUploadDate?.takeUnless { VIEWS_AS_DATE.containsMatchIn(it) },
         isLive = live,
+        isUpcoming = upcoming,
         isShort = isShortFormContent || url.orEmpty().contains("/shorts/"),
         verified = isUploaderVerified,
     )

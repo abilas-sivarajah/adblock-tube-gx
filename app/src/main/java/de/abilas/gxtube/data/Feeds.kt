@@ -212,7 +212,8 @@ object HomeFeed {
             .take(40)
             .shuffled()
         val related = lib.recommendations
-            .filter { it.id !in skip && !it.isShort }
+            // Livestreams von damals sind vorbei (gemerkt wurden sie bis zu dieser Version mit)
+            .filter { it.id !in skip && !it.isShort && !it.isLive && !it.isUpcoming }
             .take(150)
             .shuffled()
             .take(60)

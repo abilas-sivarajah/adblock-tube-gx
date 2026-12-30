@@ -46,8 +46,9 @@ class NewPipeDownloader : Downloader() {
                 throw ReCaptchaException("reCaptcha Challenge requested", request.url())
             }
             var text = response.body.string()
-            if (Http.reloadAsAppend.get() == true && request.url().contains("youtubei/v1/browse")) {
-                text = ChannelParse.sortedAsAppend(text)
+            if (request.url().contains("youtubei/v1/browse")) {
+                if (Http.reloadAsAppend.get() == true) text = ChannelParse.sortedAsAppend(text)
+                if (ChannelParse.hidesShortsViews(text)) text = ChannelParse.withShortsViews(text)
             }
             Response(
                 response.code,

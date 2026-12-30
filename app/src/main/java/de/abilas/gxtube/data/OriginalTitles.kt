@@ -61,6 +61,9 @@ object OriginalTitles {
         return _titles.value[id]
     }
 
+    /** [video] mit seinem Originaltitel, falls schon geholt. */
+    fun known(video: VideoItem): VideoItem = _titles.value[video.id]?.let { video.copy(title = it) } ?: video
+
     private fun load(id: String) {
         if (id in _titles.value || SystemClock.elapsedRealtime() < pausedUntil) return
         val title = try {

@@ -41,6 +41,7 @@ import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import org.schabi.newpipe.extractor.stream.Description
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import de.abilas.gxtube.util.Fmt
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -173,7 +174,7 @@ object YouTubeRepo {
     }
 
     suspend fun suggestions(query: String): List<String> = io {
-        runCatching { service.suggestionExtractor.suggestionList(query) }.getOrDefault(emptyList())
+        runCatching { service.suggestionExtractor.suggestionList(query).distinct() }.getOrDefault(emptyList())
     }
 
     // ---------------------------------------------------------------- Kanal
@@ -353,13 +354,19 @@ object YouTubeRepo {
         avatar = uploaderAvatars.bestUrl(160),
         text = commentText ?: Description.EMPTY_DESCRIPTION,
         likes = likeCount,
-        date = textualUploadDate.orEmpty(),
+        date = commentDate(runCatching { uploadDate?.instant?.toEpochMilli() }.getOrNull(), textualUploadDate),
         replyCount = replyCount,
         replies = replies,
         pinned = isPinned,
         hearted = isHeartedByUploader,
         byChannelOwner = isChannelOwner,
     )
+
+    /** "vor 7 Jahren (bearbeitet)" – NewPipe fragt auf Englisch, da stünde sonst "7 years ago (edited)". */
+    internal fun commentDate(at: Long?, text: String?): String {
+        val date = Fmt.ago(at, text)
+        return if (date != text && text.orEmpty().contains("(edited)")) "$date (bearbeitet)" else date
+    }
 
     suspend fun comments(videoUrl: String): CommentsResult = io {
         val info = CommentsInfo.getInfo(service, videoUrl)
@@ -415,7 +422,8 @@ object YouTubeRepo {
             url = info.url,
             name = info.name.orEmpty(),
             thumbnail = info.thumbnails.bestUrl(),
-            uploader = info.uploaderName,
+            // Im neuen Layout steht "by Lofi Girl" da
+            uploader = info.uploaderName?.removePrefix("by "),
             count = info.streamCount,
         )
         PlaylistPage(
@@ -437,7 +445,7 @@ object YouTubeRepo {
             url = runCatching { extractor.url }.getOrNull() ?: url,
             name = name,
             thumbnail = runCatching { extractor.thumbnails.bestUrl() }.getOrNull(),
-            uploader = runCatching { extractor.uploaderName }.getOrNull()?.takeIf { it.isNotBlank() },
+            uploader = runCatching { extractor.uploaderName }.getOrNull()?.removePrefix("by ")?.takeIf { it.isNotBlank() },
             count = runCatching { extractor.streamCount }.getOrDefault(-1L),
         )
         return PlaylistPage(
@@ -532,6 +540,10 @@ object YouTubeRepo {
 
     private fun botBlockText() = if (Account.loggedIn) BOT_BLOCK_SIGNED_IN_TEXT else BOT_BLOCK_TEXT
 
+    /** Liegt es am Video selbst (gelöscht, privat, gesperrt, noch nicht gestartet) – und nicht an Netz oder Bot-Sperre? */
+    fun isUnavailable(t: Throwable): Boolean = t is ContentNotAvailableException && t !is SignInConfirmNotBotException &&
+        !(t.message.orEmpty().contains("LOGIN_REQUIRED") && t.message.orEmpty().contains("bot", ignoreCase = true))
+
     fun errorText(t: Throwable): String = when (t) {
         is ReCaptchaException -> "YouTube möchte eine Bestätigung (zu viele Anfragen). Bitte später erneut versuchen."
         is SignInConfirmNotBotException -> botBlockText()
@@ -546,6 +558,10 @@ object YouTubeRepo {
                 botBlockText()
             t.message.orEmpty().contains("playlist", ignoreCase = true) ->
                 "Playlist nicht verfügbar – sie ist privat, gelöscht oder nur mit Anmeldung sichtbar."
+            // Kommt erst noch – oder ist vorbei und es gibt keine Aufzeichnung
+            t.message.orEmpty().contains("LIVE_STREAM_OFFLINE") ->
+                if (t.message.orEmpty().contains("recording", ignoreCase = true)) "Die Aufzeichnung dieses Livestreams ist nicht verfügbar."
+                else "Noch nicht gestartet: Der Livestream oder die Premiere beginnt erst noch."
             else -> "Video nicht verfügbar." + (t.message?.let { "\n$it" } ?: "")
         }
         is StreamInfo.StreamExtractException, is StreamResolver.NoPlayableStreamsException ->

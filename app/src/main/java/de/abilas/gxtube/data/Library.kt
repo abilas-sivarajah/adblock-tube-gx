@@ -323,7 +323,9 @@ object Library {
 
     // ---------------------------------------------------------------- Empfehlungen
 
-    fun addRecommendations(items: List<VideoItem>) {
+    fun addRecommendations(found: List<VideoItem>) {
+        // Laufende und geplante Livestreams nicht: Wochen später stünden sie noch als „LIVE“ auf der Startseite
+        val items = found.filter { !it.isLive && !it.isUpcoming }
         if (items.isEmpty()) return
         update { d ->
             val ids = items.map { it.id }.toSet()

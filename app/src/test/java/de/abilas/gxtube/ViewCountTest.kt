@@ -22,7 +22,7 @@ class ViewCountTest {
     """
 
     private fun views(items: String, language: String = "de") =
-        Account.parseVideos(JsonParser.`object`().from("""{"contents":[$items]}"""), language, "DE").first.map { it.viewCount }
+        Account.parseVideos(JsonParser.`object`().from("""{"contents":[$items]}"""), language).first.map { it.viewCount }
 
     @Test
     fun homeFeedInGerman() {
@@ -35,7 +35,7 @@ class ViewCountTest {
                 lockup("eeeeeeeeeee", "Keine Aufrufe"),
             ).joinToString(","),
         )
-        assertEquals(listOf(1_300_000L, 631_469L, 4017L, 1L, -1L), list)
+        assertEquals(listOf(1_300_000L, 631_469L, 4017L, 1L, 0L), list)
         assertEquals("1,3 Mio. Aufrufe", Fmt.views(list[0]))
     }
 
@@ -62,8 +62,79 @@ class ViewCountTest {
         assertEquals(1_300_000L, ViewCounts.parse("1,3 Mn görüntüleme", "tr"))
         assertEquals(1_300_000L, ViewCounts.parse("1.3மி பார்வைகள்", "ta"))
         assertEquals(4017L, ViewCounts.parse("4,017 பார்வைகள்", "ta"))
-        assertNull(ViewCounts.parse("Keine Aufrufe", "de"))
+        // Lakh und Crore
+        assertEquals(230_000L, ViewCounts.parse("2.3\u00A0லட்சம்", "ta"))
+        assertEquals(12_000_000L, ViewCounts.parse("1.2 கோடி", "ta"))
+        assertEquals(1_300_000_000L, ViewCounts.parse("1.3bn views", "en"))
+        assertEquals(0L, ViewCounts.parse("Keine Aufrufe", "de"))
+        assertNull(ViewCounts.parse("Mitglieder", "de"))
         assertNull(ViewCounts.parse(null, "de"))
         assertNull(ViewCounts.parse("1,3 M de vues", "fr"))
+    }
+
+    private fun parse(items: String, language: String = "de") =
+        Account.parseVideos(JsonParser.`object`().from("""{"contents":[$items]}"""), language).first
+
+    /** Kachel mit beliebigen Zeilen unter dem Titel. */
+    private fun tile(rows: List<List<String>>, badge: String = "13:15", title: String = "Video") = """
+        {"lockupViewModel":{"contentId":"aaaaaaaaaaa","contentType":"LOCKUP_CONTENT_TYPE_VIDEO",
+          "contentImage":{"thumbnailViewModel":{"image":{"sources":[{"url":"https://i.ytimg.com/x.jpg","width":720,"height":404}]},
+            "overlays":[{"thumbnailBottomOverlayViewModel":{"badges":[{"thumbnailBadgeViewModel":{"text":"$badge"}}]}}]}},
+          "metadata":{"lockupMetadataViewModel":{"title":{"content":"$title"},"metadata":{"contentMetadataViewModel":{"metadataRows":[
+            ${rows.joinToString(",") { r -> """{"metadataParts":[${r.joinToString(",") { """{"text":{"content":"$it"}}""" }}]}""" }}]}}}}}}
+    """
+
+    @Test
+    fun uploadDatesInGerman() {
+        val list = parse(lockup("aaaaaaaaaaa", "1 Aufruf", "vor 3 Tagen") + "," + lockup("bbbbbbbbbbb", "1 Aufruf", "vor 9 Std. gestreamt"))
+        // Mit dem Land zusammen ("de_DE") kannte NewPipe das Datum nicht – es fehlte in allen Listen aus dem Konto
+        assertEquals("vor 3 Tagen", Fmt.ago(list[0].uploadedAt, "?"))
+        assertEquals("vor 9 Stunden", Fmt.ago(list[1].uploadedAt, "?"))
+    }
+
+    @Test
+    fun scheduledStreamsAreNoViews() {
+        fun check(language: String, vararg row: String) = parse(tile(listOf(listOf("tagesschau"), row.toList()), "Anstehend"), language).single().let {
+            assertEquals(language, -1L, it.viewCount)
+            assertEquals(language, true, it.isUpcoming)
+            assertEquals(language, false, it.isLive)
+            it
+        }
+        // Früher: "8 Aufrufe" bzw. "30.127 Aufrufe"
+        assertEquals("Geplant für 30.12.99, 20:00", Fmt.ago(check("de", "8\u00A0warten", "Geplant für: 30.12.99, 20:00").uploadedAt))
+        assertEquals("Geplant für 03.01.99, 08:00", Fmt.ago(check("de", "Geplant für: 03.01.99, 08:00").uploadedAt))
+        // Auf Englisch steht der Monat vorn
+        assertEquals("Geplant für 04.01.99, 20:00", Fmt.ago(check("en", "4 waiting", "Scheduled for 1/4/99, 8:00\u202FPM").uploadedAt))
+        assertEquals("Geplant für 04.01.99, 00:30", Fmt.ago(check("en", "Scheduled for 1/4/99, 12:30\u202FAM").uploadedAt))
+        assertEquals("Geplant für 30.12.99, 20:00", Fmt.ago(check("tr", "4 kullanıcı bekliyor", "30.12.2099 20:00 tarihi için planlandı").uploadedAt))
+        assertEquals("Geplant für 04.01.99, 08:00", Fmt.ago(check("ta", "வெளியிடத் திட்டமிடப்பட்டுள்ளது: 4/1/99, 8:00").uploadedAt))
+        assertEquals(true, check("de", "8\u00A0warten").notStarted)
+    }
+
+    @Test
+    fun officialCardWithOneRow() {
+        val v = parse(tile(listOf(listOf("Rammstein Official", "55\u00A0Mio. Aufrufe", "vor 6 Jahren")))).single()
+        assertEquals(55_000_000L, v.viewCount)
+        assertEquals("vor 6 Jahren", Fmt.ago(v.uploadedAt, v.uploadedText))
+    }
+
+    @Test
+    fun shortFormWithoutTheWord() {
+        // Neue Kurzform unter ähnlichen Videos; Mitglieder-Videos nennen gar keine Aufrufe
+        assertEquals(1_300_000L, parse(tile(listOf(listOf("Kanal"), listOf("1,3\u00A0Mio.", "vor 2 Wochen")))).single().viewCount)
+        assertEquals(-1L, parse(tile(listOf(listOf("Kanal 7"), listOf("vor 2 Wochen")))).single().viewCount)
+    }
+
+    @Test
+    fun skipsPrivateVideos() {
+        val base = """"thumbnail":{"thumbnails":[{"url":"https://i.ytimg.com/x.jpg","width":320,"height":180}]}"""
+        assertEquals(
+            listOf("bbbbbbbbbbb"),
+            parse(
+                """{"playlistVideoRenderer":{"videoId":"aaaaaaaaaaa",$base,"title":{"runs":[{"text":"[Privates Video]"}]}}},
+                   {"playlistVideoRenderer":{"videoId":"bbbbbbbbbbb",$base,"title":{"runs":[{"text":"[MV] Lied [4K]"}]},"lengthSeconds":"200",
+                     "shortBylineText":{"runs":[{"text":"Kanal"}]}}}""",
+            ).map { it.id },
+        )
     }
 }

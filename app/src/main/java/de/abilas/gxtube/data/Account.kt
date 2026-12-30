@@ -16,6 +16,8 @@ import kotlinx.serialization.decodeFromString
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.localization.Localization
+import org.schabi.newpipe.extractor.localization.TimeAgoParser
 import org.schabi.newpipe.extractor.localization.TimeAgoPatternsManager
 import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.services.youtube.extractors.YoutubeChannelInfoItemExtractor
@@ -113,7 +115,10 @@ object Account {
     private fun context(): String {
         val s = Library.settings
         val version = runCatching { YoutubeParsingHelper.getClientVersion() }.getOrDefault("2.20260805.01.00")
-        return """{"client":{"clientName":"WEB","clientVersion":"$version","hl":"${s.language}","gl":"${s.country}"},""" +
+        // Mit Zeitzone: Sonst schreibt YouTube geplante Streams in kalifornischer Zeit
+        val zone = java.util.TimeZone.getDefault()
+        return """{"client":{"clientName":"WEB","clientVersion":"$version","hl":"${s.language}","gl":"${s.country}",""" +
+            """"timeZone":${quote(zone.id)},"utcOffsetMinutes":${zone.getOffset(System.currentTimeMillis()) / 60_000}},""" +
             """"user":{"lockedSafetyMode":false}}"""
     }
 
@@ -179,7 +184,7 @@ object Account {
     )
 
     /** Sucht Videos, Kanäle und das Weiterlade-Token überall in der Antwort. */
-    private fun walk(node: Any?, found: Found, parser: org.schabi.newpipe.extractor.localization.TimeAgoParser?) {
+    private fun walk(node: Any?, found: Found, parser: TimeAgoParser?) {
         when (node) {
             is JsonObject -> {
                 for ((key, value) in node) {
@@ -204,34 +209,56 @@ object Account {
         }
     }
 
-    private fun collect(found: Found, language: String): List<VideoItem> {
+    private fun collect(found: Found, language: String, parser: TimeAgoParser?): List<VideoItem> {
         val collector = StreamInfoItemsCollector(ServiceList.YouTube.serviceId)
-        val items = mutableListOf<StreamInfoItem>()
-        found.videos.forEach { v ->
-            val item = runCatching { collector.extract(v.extractor) }.getOrNull() ?: return@forEach
-            // NewPipe versteht nur englische Zahlen: Aus "1,3 Mio. Aufrufe" würde 1, aus "631.469 Aufrufe" 631
-            // (-1 bleibt: keine Aufrufzahl, z. B. bei Premieren)
-            if (item.viewCount >= 0) ViewCounts.parse(ViewCounts.text(v.json), language)?.let { item.viewCount = it }
-            items += item
-        }
-        return items.mapNotNull { it.toVideoItem() }.distinctBy { it.id }
+        return found.videos.mapNotNull { v ->
+            val item = runCatching { collector.extract(v.extractor) }.getOrNull()?.toVideoItem() ?: return@mapNotNull null
+            if (item.isPlaceholder) return@mapNotNull null
+            // NewPipe versteht nur Englisch: Aus "1,3 Mio. Aufrufe" würde 1, aus "631.469 Aufrufe" 631 – und aus
+            // "Geplant für: 30.12.26, 11:00" 30.127 Aufrufe
+            val scheduled = if (item.isLive) null else ViewCounts.scheduled(v.json, language)
+            when {
+                scheduled != null -> item.copy(
+                    isUpcoming = true, viewCount = -1, durationSec = -1,
+                    uploadedAt = scheduled.at ?: item.uploadedAt, uploadedText = scheduled.text,
+                )
+                item.isUpcoming -> item.copy(viewCount = -1)
+                else -> {
+                    // Fehlt das Datum, hält NewPipe die Aufrufe dafür
+                    val date = (ViewCounts.singleRowDate(v.json) ?: item.uploadedText)?.takeUnless { ViewCounts.isViews(it, language) }
+                    item.copy(
+                        viewCount = ViewCounts.of(v.json, language) ?: -1,
+                        uploadedAt = item.uploadedAt ?: date?.let { parseAgo(it, parser) },
+                        uploadedText = date,
+                    )
+                }
+            }
+        }.distinctBy { it.id }
     }
 
+    /** Auch YouTubes neue Kurzform "vor 9 Std. gestreamt" – NewPipe kennt nur ausgeschriebene Einheiten. */
+    private fun parseAgo(text: String, parser: TimeAgoParser?): Long? {
+        val long = SHORT_UNITS.entries.fold(text) { t, (short, long) -> t.replace(short, long) }
+        return runCatching { parser?.parse(long)?.instant?.toEpochMilli() }.getOrNull()
+    }
+
+    private val SHORT_UNITS = mapOf(
+        " Std." to " Stunden", " Min." to " Minuten", " Sek." to " Sekunden", " Mon." to " Monaten", " Wo." to " Wochen", " Wchn." to " Wochen",
+    )
+
     /** Videos und Weiterlade-Token aus einer Antwort in [language] (Sprache aus [context]). */
-    internal fun parseVideos(json: JsonObject, language: String, country: String): Pair<List<VideoItem>, String?> {
-        val parser = runCatching {
-            TimeAgoPatternsManager.getTimeAgoParserFor(
-                org.schabi.newpipe.extractor.localization.Localization(language, country),
-            )
-        }.getOrNull()
+    internal fun parseVideos(json: JsonObject, language: String): Pair<List<VideoItem>, String?> {
+        // Nur die Sprache: Mit Land ("de_DE") kennt NewPipe das Datum nicht – dann fehlte es überall
+        val parser = TimeAgoPatternsManager.getTimeAgoParserFor(if (language == "en") Localization("en", "GB") else Localization(language))
+            ?: TimeAgoPatternsManager.getTimeAgoParserFor(Localization(language))
         val found = Found()
         walk(json, found, parser)
-        return collect(found, language) to found.continuation
+        return collect(found, language, parser) to found.continuation
     }
 
     private suspend fun browsePaged(fields: String): Paged<VideoItem> {
         val s = Library.settings
-        val (videos, token) = parseVideos(call("browse", fields), s.language, s.country)
+        val (videos, token) = parseVideos(call("browse", fields), s.language)
         return Paged(
             videos,
             token?.let { t -> suspend { browsePaged(""""continuation":${quote(t)}""") } },

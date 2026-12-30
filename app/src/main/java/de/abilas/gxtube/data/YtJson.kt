@@ -54,38 +54,93 @@ object YtJson {
  * Gebraucht, wo die Antwort nicht auf Englisch kommt – NewPipe selbst liest nur "1.3M views".
  */
 object ViewCounts {
-    private class Style(val decimal: Char, val units: Map<String, Double>)
+    /** [words]: daran erkennt man Aufrufe und Zuschauer – "8 warten" oder "30.12.26, 11:00" sind keine. */
+    private class Style(val decimal: Char, val units: Map<String, Double>, val words: List<String>)
 
     /** Die Sprachen aus den Einstellungen. Achtung: "B" heißt auf Englisch Milliarde, auf Türkisch Tausend. */
     private val styles = mapOf(
-        "de" to Style(',', mapOf("tsd" to 1e3, "mio" to 1e6, "mrd" to 1e9)),
-        "en" to Style('.', mapOf("k" to 1e3, "m" to 1e6, "b" to 1e9)),
-        "tr" to Style(',', mapOf("b" to 1e3, "bin" to 1e3, "mn" to 1e6, "mr" to 1e9)),
-        "ta" to Style('.', mapOf("ஆ" to 1e3, "மி" to 1e6, "பி" to 1e9)),
+        "de" to Style(',', mapOf("tsd" to 1e3, "mio" to 1e6, "mrd" to 1e9), listOf("aufruf", "zuschauer")),
+        "en" to Style('.', mapOf("k" to 1e3, "m" to 1e6, "b" to 1e9, "bn" to 1e9), listOf("view", "watching")),
+        "tr" to Style(',', mapOf("b" to 1e3, "bin" to 1e3, "mn" to 1e6, "mr" to 1e9), listOf("görüntüleme", "izliyor", "izleyici")),
+        "ta" to Style(
+            '.',
+            // Lakh (100.000) und Crore (10 Mio.) schreibt YouTube auf Tamil neben den internationalen Einheiten
+            mapOf("ஆ" to 1e3, "ஆயிரம்" to 1e3, "மி" to 1e6, "பி" to 1e9, "லட்சம்" to 1e5, "கோடி" to 1e7),
+            listOf("பார்வை", "பார்க்கிற"),
+        ),
     )
 
     /** Zahl (auch mit Trennzeichen) und das Wort dahinter – dazwischen steht oft ein geschütztes Leerzeichen. */
     private val NUMBER = Regex("""(\d+(?:[.,]\d+)*)[\s\u00A0\u202F]*([\p{L}\p{M}]*)""")
 
-    /** null: keine Zahl im Text ("Keine Aufrufe") oder unbekannte Sprache. */
+    /** null: keine Zahl im Text oder unbekannte Sprache. "Keine Aufrufe" ist 0. */
     fun parse(text: String?, language: String): Long? {
         val style = styles[language] ?: return null
-        val m = NUMBER.find(text ?: return null) ?: return null
+        val m = NUMBER.find(text ?: return null) ?: return if (style.words.any { text.contains(it, ignoreCase = true) }) 0L else null
         val number = m.groupValues[1].filter { it.isDigit() || it == style.decimal }.replace(',', '.').toDoubleOrNull() ?: return null
         return Math.round(number * (style.units[m.groupValues[2].lowercase()] ?: 1.0))
     }
 
-    /** Text mit den Aufrufen aus einem Video-Eintrag – an denselben Stellen, an denen NewPipe ihn sucht. */
-    fun text(video: JsonObject): String? {
-        // Heutige Kacheln (lockupViewModel): letzte Zeile, erster Teil
-        val rows = video.getObject("metadata").getObject("lockupMetadataViewModel").getObject("metadata")
+    /** Ist das eine Aufrufzahl? Mit Wort ("620.000 Aufrufe") oder – neue Kurzform – nur Zahl und Einheit ("1,3 Mio."). */
+    private fun isCount(text: String, style: Style): Boolean {
+        if (style.words.any { text.contains(it, ignoreCase = true) }) return true
+        val m = NUMBER.matchEntire(text.trim().removeSuffix(".")) ?: return false
+        return m.groupValues[2].let { it.isEmpty() || it.lowercase() in style.units }
+    }
+
+    /** Steht in [text] ausdrücklich eine Aufrufzahl ("55 Mio. Aufrufe")? */
+    fun isViews(text: String, language: String): Boolean =
+        styles[language]?.words?.any { text.contains(it, ignoreCase = true) } == true
+
+    /** Zeilen unter dem Titel einer heutigen Kachel (lockupViewModel), ohne leere. */
+    private fun rows(video: JsonObject): List<List<String>> =
+        video.getObject("metadata").getObject("lockupMetadataViewModel").getObject("metadata")
             .getObject("contentMetadataViewModel").getArray("metadataRows")
-            .mapNotNull { row -> (row as? JsonObject)?.takeIf { it.has("metadataParts") }?.getArray("metadataParts") }
-        if (rows.isNotEmpty()) return YtJson.text(rows.last().getObject(0).get("text"))
+            .map { row -> (row as? JsonObject)?.getArray("metadataParts").orEmpty().mapNotNull { YtJson.text((it as? JsonObject)?.get("text")) } }
+            .filter { it.isNotEmpty() }
+
+    /** Aufrufe (oder Zuschauer) eines Video-Eintrags – null, wenn YouTube keine nennt. */
+    fun of(video: JsonObject, language: String): Long? {
+        val style = styles[language] ?: return null
+        val rows = rows(video)
+        if (rows.isNotEmpty()) {
+            // Meist letzte Zeile, erster Teil. Manche Kacheln haben nur eine Zeile: Kanal, Aufrufe, Datum
+            val parts = rows.last().let { if (rows.size == 1 && it.size > 2) it.drop(1) else it }
+            return parts.firstOrNull { isCount(it, style) }?.let { parse(it, language) }
+        }
         // Ältere Einträge; "videoInfo" steht in Playlists: Aufrufe, Punkt, Datum
-        return YtJson.text(video.get("viewCountText"))
+        val text = YtJson.text(video.get("viewCountText"))
             ?: video.getObject("videoInfo").getArray("runs").getObject(0).getString("text")
             ?: YtJson.text(video.get("shortViewCountText"))
+        return text?.takeIf { isCount(it, style) }?.let { parse(it, language) }
+    }
+
+    /** Datum einer Kachel mit nur einer Zeile (Kanal, Aufrufe, Datum) – NewPipe hält dort die Aufrufe dafür. Sonst null. */
+    fun singleRowDate(video: JsonObject): String? = rows(video).singleOrNull()?.takeIf { it.size > 2 }?.last()
+
+    /** Geplanter Livestream oder Premiere: wann es losgeht ([at], wenn lesbar) und wie YouTube es schreibt. */
+    data class Scheduled(val at: Long?, val text: String)
+
+    /** "30.12.26, 20:00" (de), "30.12.2026 20:00" (tr), "30/12/26, 20:00" (ta), "12/30/26, 8:00 PM" (en) */
+    private val DATE_TIME = Regex("""(\d{1,2})[./](\d{1,2})[./](\d{2,4}),?[\s\u00A0\u202F]+(\d{1,2}):(\d{2})(?:[\s\u00A0\u202F]*([AP])M)?""")
+    private val WAITING = Regex("""\b(?:warten|wartet|waiting|bekliyor)\b|காத்திருக்""", RegexOption.IGNORE_CASE)
+
+    /** Steht statt der Aufrufe eine geplante Zeit da ("8 warten · Geplant für: 30.12.26, 20:00")? Sonst null. */
+    fun scheduled(video: JsonObject, language: String, zone: java.time.ZoneId = java.time.ZoneId.systemDefault()): Scheduled? {
+        val parts = rows(video).lastOrNull().orEmpty()
+        parts.forEach { text ->
+            val g = DATE_TIME.find(text)?.groupValues ?: return@forEach
+            val (first, second) = g[1].toInt() to g[2].toInt()
+            // Nur auf Englisch steht der Monat vorn
+            val (day, month) = if (language == "en") second to first else first to second
+            val year = g[3].toInt().let { if (it < 100) 2000 + it else it }
+            val hour = g[4].toInt().let { h -> if (g[6].isEmpty()) h else h % 12 + if (g[6] == "P") 12 else 0 }
+            val at = runCatching {
+                java.time.LocalDateTime.of(year, month, day, hour, g[5].toInt()).atZone(zone).toInstant().toEpochMilli()
+            }.getOrNull()
+            return Scheduled(at, text)
+        }
+        return parts.firstOrNull { WAITING.containsMatchIn(it) }?.let { Scheduled(null, it) }
     }
 }
 
@@ -104,7 +159,7 @@ object ChannelParse {
         val header = YtJson.findObject(browse.getObject("header")) { it.has("pageHeaderViewModel") }?.getObject("pageHeaderViewModel")
         val parts = header?.getObject("metadata")?.let { m ->
             YtJson.findAll(m) { it.has("metadataParts") }
-                .flatMap { row -> row.getArray("metadataParts").mapNotNull { p -> YtJson.text((p as? JsonObject)?.get("text")) } }
+                .flatMap { row -> row.getArray("metadataParts").flatMap { p -> (p as? JsonObject)?.let(::headerTexts).orEmpty() } }
         }.orEmpty()
         if (parts.isNotEmpty()) {
             val handle = parts.firstOrNull { it.startsWith("@") }
@@ -121,6 +176,35 @@ object ChannelParse {
             videos = YtJson.text(c4.get("videosCountText")),
         )
     }
+
+    private val ICON = Regex("YTICON_[A-Z0-9_]*(PERSON|VIDEO)")
+
+    /**
+     * Texte eines Eintrags der Kopfzeile. Seit Ende 2026 stehen Abonnenten und Videos in einem Stück, "2,31 Mio.38.618" –
+     * davor und dazwischen nur Symbole. Hier an den Symbolen getrennt und mit den Wörtern dazu.
+     */
+    private fun headerTexts(part: JsonObject): List<String> {
+        val text = YtJson.text(part.get("text")) ?: return emptyList()
+        fun icon(o: Any?): String? = (o as? JsonObject)?.let { ICON.find(com.grack.nanojson.JsonWriter.string(it))?.groupValues?.get(1) }
+        val cuts = part.getObject("text").getArray("attachmentRuns").mapNotNull { run ->
+            icon(run)?.let { (run as JsonObject).getInt("startIndex") to it }
+        }.filter { it.first in 0..text.length }.sortedBy { it.first }
+        val lead = icon(part.getObject("leadingIcon"))
+        if (lead == null && cuts.isEmpty()) return listOf(text)
+        val marks = listOf(0 to lead) + cuts
+        return marks.mapIndexedNotNull { i, (from, kind) ->
+            val number = text.substring(from, marks.getOrNull(i + 1)?.first ?: text.length).trim()
+            when {
+                number.none(Char::isDigit) -> number.ifEmpty { null }
+                kind == "VIDEO" && !VIDEOS.containsMatchIn(number) -> if (number == "1") "1 Video" else "$number Videos"
+                kind == "PERSON" && WORD.find(number) == null -> if (number == "1") "1 Abonnent" else "$number Abonnenten"
+                else -> number
+            }
+        }
+    }
+
+    /** Ein ganzes Wort (nicht nur die Einheit "Mio.", "Tsd.", "K"). */
+    private val WORD = Regex("\\p{L}{5,}")
 
     /** Sortierungen über der Video-Liste eines Kanal-Tabs (leer, wenn YouTube keine anbietet). */
     fun sorts(browse: JsonObject): List<ChannelSort> {
@@ -150,6 +234,27 @@ object ChannelParse {
             val token = YtJson.continuationToken(chip) ?: return@mapNotNull null
             ChannelSort(label, token, chip.getBoolean("isSelected"))
         }.distinctBy { it.label }
+    }
+
+    /** Steckt in der Antwort ein Short, dessen Aufrufe NewPipe nicht findet? (Schnelle Prüfung ohne Auslesen.) */
+    fun hidesShortsViews(text: String): Boolean = text.contains("\"shortsLockupViewModel\"") && text.contains("\"secondRow\"")
+
+    /**
+     * Shorts: YouTube schickt die Aufrufe seit Ende 2026 unter "secondRow" statt "secondaryText" – NewPipe liest nur das
+     * zweite, die Kacheln standen ohne Aufrufe da. Hier an die alte Stelle kopiert.
+     */
+    fun withShortsViews(text: String): String {
+        val json = runCatching { com.grack.nanojson.JsonParser.`object`().from(text) }.getOrNull() ?: return text
+        var changed = false
+        YtJson.findAll(json) { it.has("shortsLockupViewModel") }.forEach { o ->
+            val overlay = o.getObject("shortsLockupViewModel").getObject("overlayMetadata")
+            if (overlay.isEmpty() || YtJson.text(overlay.get("secondaryText")) != null) return@forEach
+            val part = YtJson.findObject(overlay.get("secondRow")) { it.has("text") } ?: return@forEach
+            val views = YtJson.text(part.get("text")) ?: return@forEach
+            overlay["secondaryText"] = JsonObject().apply { put("content", views) }
+            changed = true
+        }
+        return if (changed) com.grack.nanojson.JsonWriter.string(json) else text
     }
 
     /**
