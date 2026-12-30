@@ -38,9 +38,20 @@ object CastProtocol {
         put("protocol", VERSION)
     }
 
+    /** Höchstens [MAX_QUEUE] Einträge – bei einer längeren Playlist die um das gewählte Video, sonst fehlte es am PC. */
+    internal fun queueAround(queue: List<VideoItem>, id: String): List<VideoItem> {
+        if (queue.size <= MAX_QUEUE) return queue
+        val from = (queue.indexOfFirst { it.id == id } - QUEUE_BEFORE).coerceIn(0, queue.size - MAX_QUEUE)
+        return queue.subList(from, from + MAX_QUEUE)
+    }
+
+    private const val MAX_QUEUE = 500
+    /** So viele vor dem gewählten Video – für „Zurück“. */
+    private const val QUEUE_BEFORE = 50
+
     fun play(video: VideoItem, queue: List<VideoItem>, startMs: Long?) = msg("play") {
         put("video", videoJson(video))
-        if (queue.isNotEmpty()) put("queue", buildJsonArray { queue.take(500).forEach { add(videoJson(it)) } })
+        if (queue.isNotEmpty()) put("queue", buildJsonArray { queueAround(queue, video.id).forEach { add(videoJson(it)) } })
         if (startMs != null && startMs > 0) put("startMs", startMs)
     }
 

@@ -116,4 +116,34 @@ class ChannelParseTest {
         assertEquals(ChannelMeta(), ChannelParse.meta(none))
         assertTrue(ChannelParse.sorts(none).isEmpty())
     }
+
+    @Test
+    fun shortsViewsAtTheNewPlace() {
+        val text = """{"contents":[{"shortsLockupViewModel":{"overlayMetadata":{"primaryText":{"content":"Titel 5 Tricks"},
+            "secondRow":{"metadataParts":[{"text":{"content":"177k views"}}]}}}},
+            {"shortsLockupViewModel":{"overlayMetadata":{"primaryText":{"content":"Alt"},"secondaryText":{"content":"9 views"}}}}]}"""
+        assertTrue(ChannelParse.hidesShortsViews(text))
+        val items = JsonParser.`object`().from(ChannelParse.withShortsViews(text)).getArray("contents")
+        fun views(i: Int) = items.getObject(i).getObject("shortsLockupViewModel").getObject("overlayMetadata").getObject("secondaryText").getString("content")
+        assertEquals("177k views", views(0))
+        assertEquals("9 views", views(1))
+        // Nichts zu tun: Text bleibt, wie er ist
+        assertEquals("{\"a\":1}", ChannelParse.withShortsViews("{\"a\":1}"))
+    }
+
+    @Test
+    fun headerWithIconsInsteadOfWords() {
+        // So kam die Kopfzeile im Dezember 2026: beide Zahlen in einem Text, getrennt nur durch ein Symbol
+        fun icon(name: String) = """{"sources":[{"customImageSource":{"youtubeIconSource":{"clientResource":{"icon":"$name"}}}}]}"""
+        fun header(content: String, cut: Int?) = JsonParser.`object`().from(
+            """{"header":{"pageHeaderRenderer":{"content":{"pageHeaderViewModel":{"metadata":{"contentMetadataViewModel":{"metadataRows":[{"metadataParts":[
+              {"text":{"content":"@tagesschau"}},
+              {"text":{"content":"$content"${cut?.let { ""","attachmentRuns":[{"startIndex":$it,"length":0,"element":{"type":{"imageType":{"image":${icon("YTICON_OUTLINE_VIDEO_S24")}}}}}]""" }.orEmpty()}},
+               "leadingIcon":{"height":12,"width":12,"ytIcon":${icon("YTICON_OUTLINE_PERSON2_S24")}}}
+            ]}]}}}}}}}""",
+        )
+        assertEquals(ChannelMeta("@tagesschau", "2,31 Mio. Abonnenten", "38.618 Videos"), ChannelParse.meta(header("2,31 Mio.38.618", 9)))
+        assertEquals(ChannelMeta("@tagesschau", "1 Abonnent", "1 Video"), ChannelParse.meta(header("11", 1)))
+        assertEquals(ChannelMeta("@tagesschau", "512 Abonnenten", null), ChannelParse.meta(header("512", null)))
+    }
 }

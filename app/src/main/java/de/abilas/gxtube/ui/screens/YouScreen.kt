@@ -76,6 +76,7 @@ import de.abilas.gxtube.data.YouTubeRepo
 import de.abilas.gxtube.ui.LocalNav
 import de.abilas.gxtube.ui.components.SectionHeader
 import de.abilas.gxtube.ui.components.Thumbnail
+import de.abilas.gxtube.ui.components.originalTitle
 import de.abilas.gxtube.ui.theme.Yt
 import de.abilas.gxtube.ui.theme.YtColors
 import kotlinx.coroutines.Dispatchers
@@ -226,10 +227,10 @@ fun YouScreen() {
                                 .width(160.dp)
                                 .clickable { nav.openVideo(h.video) },
                         ) {
-                            Thumbnail(h.video, Modifier.fillMaxWidth(), corner = 8.dp)
+                            Thumbnail(h.video.asStored(), Modifier.fillMaxWidth(), corner = 8.dp)
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                h.video.title,
+                                originalTitle(h.video),
                                 fontSize = 13.sp,
                                 lineHeight = 17.sp,
                                 color = Yt.colors.text,
@@ -245,12 +246,12 @@ fun YouScreen() {
 
         item { SectionHeader("Playlists") }
         item {
-            PlaylistEntry(Icons.Outlined.Schedule, "Später ansehen", "${lib.watchLater.size} Videos") {
+            PlaylistEntry(Icons.Outlined.Schedule, "Später ansehen", listSubtitle(lib.watchLater.size, account != null)) {
                 nav.openLibrary("later")
             }
         }
         item {
-            PlaylistEntry(Icons.Outlined.ThumbUp, "Videos mit \"Mag ich\"", "${lib.liked.size} Videos") {
+            PlaylistEntry(Icons.Outlined.ThumbUp, "Videos mit \"Mag ich\"", listSubtitle(lib.liked.size, account != null)) {
                 nav.openLibrary("liked")
             }
         }
@@ -311,6 +312,12 @@ fun YouScreen() {
             },
         )
     }
+}
+
+/** Angemeldet öffnet sich zuerst die Liste aus dem Konto – die Zahl vom Handy allein wäre dann falsch ("0 Videos"). */
+private fun listSubtitle(local: Int, signedIn: Boolean): String {
+    val videos = if (local == 1) "1 Video" else "$local Videos"
+    return if (signedIn) "YouTube-Konto · $videos auf diesem Handy" else videos
 }
 
 @Composable

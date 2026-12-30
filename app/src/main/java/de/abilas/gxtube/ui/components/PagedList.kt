@@ -37,6 +37,8 @@ class PagedList<T>(
 
     private var source: (suspend () -> Paged<T>)? = null
     private var next: (suspend () -> Paged<T>)? = null
+    /** Die nächste noch nicht geladene Seite (null: alles da) – für „Alle abspielen“. */
+    val nextPage: (suspend () -> Paged<T>)? get() = next
     private var job: Job? = null
     /** Wie oft das Nachladen zuletzt hintereinander gescheitert ist. */
     private var failures = 0

@@ -1,5 +1,6 @@
 package de.abilas.gxtube.ui.screens
 
+import de.abilas.gxtube.ui.components.ScrollToTopOnChange
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
 import de.abilas.gxtube.ui.components.videoCardPlaceholders
@@ -40,6 +41,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -90,6 +92,9 @@ class SearchViewModel(initial: String) : ViewModel() {
     var correction by mutableStateOf<String?>(null)
         private set
     val results = PagedList<ListEntry>(viewModelScope) { it.key }
+    /** Zählt die Suchen: Jede neue beginnt wieder oben. */
+    var round by mutableIntStateOf(0)
+        private set
     private var suggestJob: Job? = null
 
     init {
@@ -117,6 +122,7 @@ class SearchViewModel(initial: String) : ViewModel() {
         field = TextFieldValue(q, TextRange(q.length))
         submitted = q
         correction = null
+        round++
         Library.addSearch(q)
         results.start {
             val (suggestion, page) = YouTubeRepo.search(q, filter)
@@ -143,6 +149,7 @@ fun SearchScreen(initial: String) {
     val editing = focused && (vm.submitted == null || vm.field.text != vm.submitted)
 
     LaunchedEffect(Unit) { if (vm.submitted == null) focus.requestFocus() }
+    ScrollToTopOnChange(vm.round, listState)
     LoadMoreEffect(listState, enabled = vm.results.hasMore && !editing) { vm.results.loadMore() }
 
     fun doSubmit(q: String) {

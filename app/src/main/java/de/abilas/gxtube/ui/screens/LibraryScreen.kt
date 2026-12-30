@@ -58,6 +58,7 @@ import de.abilas.gxtube.ui.components.LoadMoreEffect
 import de.abilas.gxtube.ui.components.LoadingBox
 import de.abilas.gxtube.ui.components.PagedList
 import de.abilas.gxtube.data.Library
+import de.abilas.gxtube.data.OriginalTitles
 import de.abilas.gxtube.data.filterShorts
 import de.abilas.gxtube.ui.LocalNav
 import de.abilas.gxtube.ui.components.Avatar
@@ -104,12 +105,13 @@ fun LibraryScreen(kind: String) {
         else -> "Verlauf"
     }
     var query by rememberSaveable { mutableStateOf("") }
+    val titles by OriginalTitles.titles.collectAsStateWithLifecycle()
     val videos = when (kind) {
         "later" -> lib.watchLater
         "liked" -> lib.liked
         else -> lib.history.map { it.video }
-    }.filterShorts(lib.settings.shortsEnabled)
-    val shown = videos.matching(query)
+    }.filterShorts(lib.settings.shortsEnabled).map { it.asStored() }
+    val shown = videos.matching(query, titles)
 
     Column(Modifier.fillMaxSize()) {
         BackTopBar(title) {
@@ -200,11 +202,11 @@ fun LibraryScreen(kind: String) {
     }
 }
 
-/** Videos, in deren Titel oder Kanalnamen alle Wörter von [query] vorkommen. */
-internal fun List<VideoItem>.matching(query: String): List<VideoItem> {
+/** Videos, in deren Titel (gemerkt oder Original aus [titles], das auch angezeigt wird) oder Kanalnamen alle Wörter von [query] vorkommen. */
+internal fun List<VideoItem>.matching(query: String, titles: Map<String, String?> = emptyMap()): List<VideoItem> {
     val words = query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
     if (words.isEmpty()) return this
-    return filter { v -> "${v.title} ${v.channelName}".lowercase().let { text -> words.all { it in text } } }
+    return filter { v -> "${v.title} ${titles[v.id].orEmpty()} ${v.channelName}".lowercase().let { text -> words.all { it in text } } }
 }
 
 @Composable
@@ -287,6 +289,8 @@ private fun AccountList(kind: String, onLocal: () -> Unit) {
     val lib by Library.data.collectAsStateWithLifecycle()
     val videos = vm.list.items.filterShorts(lib.settings.shortsEnabled)
     LoadMoreEffect(listState, enabled = vm.list.hasMore) { vm.list.loadMore() }
+    // Geladen sind erst die Seiten, die man gesehen hat – der Rest kommt im Hintergrund in die Warteschlange
+    fun playFrom(v: VideoItem) = PlayerController.playList(v, videos, vm.list.nextPage) { it.filterShorts(lib.settings.shortsEnabled) }
     Column(Modifier.fillMaxSize()) {
         BackTopBar(
             when (kind) {
@@ -301,14 +305,14 @@ private fun AccountList(kind: String, onLocal: () -> Unit) {
                 item {
                     Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text("${videos.size}${if (vm.list.hasMore) "+" else ""} Videos", color = Yt.colors.textSecondary, modifier = Modifier.weight(1f))
-                        PrimaryPill("Alle abspielen", onClick = { PlayerController.play(videos.first(), videos) })
+                        PrimaryPill("Alle abspielen", onClick = { playFrom(videos.first()) })
                     }
                 }
             }
             itemsIndexed(videos, key = { _, v -> v.id }) { index, v ->
                 VideoRow(
                     v,
-                    onClick = { if (kind == "history") nav.openVideo(v) else PlayerController.play(v, videos) },
+                    onClick = { if (kind == "history") nav.openVideo(v) else playFrom(v) },
                     index = if (kind == "history") null else index + 1,
                 )
             }

@@ -39,6 +39,8 @@ import de.abilas.gxtube.cast.RemoteState
 import de.abilas.gxtube.data.Account
 import de.abilas.gxtube.data.Chapter
 import de.abilas.gxtube.data.Library
+import de.abilas.gxtube.data.OriginalTitles
+import de.abilas.gxtube.data.Paged
 import de.abilas.gxtube.data.SponsorBlock
 import de.abilas.gxtube.data.SponsorInfo
 import de.abilas.gxtube.data.SponsorSegment
@@ -57,6 +59,7 @@ import de.abilas.gxtube.twitch.TwitchPlayer
 import de.abilas.gxtube.twitch.twitchErrorText
 import de.abilas.gxtube.twitch.TwitchWatchInfo
 import de.abilas.gxtube.ui.components.retryPause
+import de.abilas.gxtube.util.Fmt
 import de.abilas.gxtube.util.catching
 import de.abilas.gxtube.util.isOffline
 import de.abilas.gxtube.util.online
@@ -84,6 +87,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamType
 
@@ -143,6 +147,10 @@ object PlayerController {
     private const val PREFETCH_MAX = 3
     /** So lange vor dem Ende eines Videos wird das nächste vorbereitet. */
     private const val PREFETCH_BEFORE_END_MS = 25_000L
+    /** Länger wartet der Start eines Videos nicht auf den Originaltitel (für Verlauf und Benachrichtigung). */
+    private const val TITLE_WAIT_MS = 500L
+    /** So lang wird eine Warteschlange höchstens (siehe [playList]). */
+    private const val MAX_LIST = 2000
 
     private lateinit var app: Application
     private val scope = MainScope()
@@ -221,6 +229,8 @@ object PlayerController {
     private var retriedVideo: String? = null
     private var retriedAt = 0L
     private var qualityOverride: Int? = null
+    /** Startstelle des laufenden Ladens (z. B. aus einem Link mit "?t=90") – für „Erneut versuchen“. */
+    private var requestedStart: Long? = null
     /** Laufender Qualitätswechsel – wird beim Videowechsel abgebrochen. */
     private var qualityJob: Job? = null
     /** App im Hintergrund (ohne Bild-im-Bild)? */
@@ -235,7 +245,13 @@ object PlayerController {
     private class Prefetch(val job: Deferred<StreamInfo>, val at: Long)
     private val prefetched = LinkedHashMap<String, Prefetch>()
 
+    /** Vorher gelaufene Videos – dorthin führt „Zurück“, wenn es in der Warteschlange kein vorheriges gibt. */
+    private val trail = WatchTrail()
+
     val player: ExoPlayer by lazy { createPlayer() }
+
+    /** Derselbe Player für Benachrichtigung, Sperrbildschirm und Kopfhörer – mit „Zurück“ und „Weiter“. */
+    val sessionPlayer: SessionPlayer by lazy { SessionPlayer(player) }
 
     private val _twitchCover = MutableStateFlow<TwitchAdState.Cover?>(null)
     /** Twitch: Der Player zeigt gerade Werbung (verdeckt, stumm) oder das schwarze Ersatzbild. */
@@ -390,6 +406,8 @@ object PlayerController {
     // ------------------------------------------------------------ Starten / Beenden
 
     fun play(video: VideoItem, queue: List<VideoItem> = emptyList(), startMs: Long? = null) {
+        remember(video)
+        queueJob?.cancel()
         if (Cast.connected) {
             castPlay(video, queue, startMs)
             return
@@ -405,6 +423,40 @@ object PlayerController {
         load(video, startMs, shorts = false, queue = queue)
     }
 
+    /** Holt den Rest einer Playlist in die Warteschlange. */
+    private var queueJob: Job? = null
+
+    /**
+     * Aus einer Playlist abspielen. In der App ist davon erst da, was man durchgeblättert hat (100 Videos je Seite) –
+     * [more] holt den Rest im Hintergrund dazu, sonst wäre „Alle abspielen“ nach der ersten Seite zu Ende.
+     */
+    fun playList(
+        video: VideoItem,
+        queue: List<VideoItem>,
+        more: (suspend () -> Paged<VideoItem>)?,
+        shuffle: Boolean = false,
+        keep: (List<VideoItem>) -> List<VideoItem> = { it },
+    ) {
+        play(video, queue)
+        // Der PC bekommt die Warteschlange auf einmal
+        if (more == null || _remote.value) return
+        queueJob = scope.launch {
+            var current = queue
+            var fetch: suspend () -> Paged<VideoItem> = more
+            while (current.size < MAX_LIST) {
+                val page = catching { fetch() }.getOrNull() ?: return@launch
+                val n = _now.value ?: return@launch
+                // Inzwischen läuft etwas anderes
+                if (n.queue !== current) return@launch
+                val longer = extendQueue(current, n.queueIndex, keep(page.items), shuffle)
+                _now.update { if (it != null && it.queue === current) it.copy(queue = longer) else it }
+                current = longer
+                fetch = page.loadMore ?: return@launch
+                delay(300)
+            }
+        }
+    }
+
     fun playShort(video: VideoItem) {
         // Shorts laufen immer auf dem Handy; ein Video am PC läuft dort weiter
         if (_remote.value) {
@@ -416,6 +468,7 @@ object PlayerController {
             return
         }
         _mode.value = PlayerMode.SHORTS
+        trail.clear()
         fullscreen.value = false
         qualityOverride = null
         load(video, 0, shorts = true, queue = emptyList())
@@ -432,6 +485,8 @@ object PlayerController {
             return
         }
         saveProgress()
+        trail.clear()
+        queueJob?.cancel()
         repeatVideo = null
         onlineJob?.cancel()
         loadJob?.cancel()
@@ -452,10 +507,18 @@ object PlayerController {
             Cast.play(n.video, n.queue, Cast.positionNow().takeIf { it > 0 })
             return
         }
-        load(n.video, player.currentPosition.takeIf { it > 0 }, _mode.value == PlayerMode.SHORTS, n.queue)
+        // Ging schon das Laden schief, steht der Player noch bei 0 – dann gilt die Stelle, die gewünscht war
+        load(n.video, player.currentPosition.takeIf { it > 0 } ?: requestedStart, _mode.value == PlayerMode.SHORTS, n.queue)
     }
 
-    private fun load(video: VideoItem, startMs: Long?, shorts: Boolean, queue: List<VideoItem>, autoPlay: Boolean = true) {
+    /**
+     * [skip]: Durch eine Warteschlange hierher gekommen (1: von selbst oder mit „Weiter“, -1: mit „Zurück“) – ist das
+     * Video gelöscht oder privat, in dieser Richtung weitergehen.
+     */
+    private fun load(
+        video: VideoItem, startMs: Long?, shorts: Boolean, queue: List<VideoItem>,
+        autoPlay: Boolean = true, skip: Int = 0,
+    ) {
         saveProgress()
         onlineJob?.cancel()
         loadJob?.cancel()
@@ -477,7 +540,10 @@ object PlayerController {
         if (repeatVideo != video.id) repeatVideo = null
         player.repeatMode = if (shorts || repeatVideo != null) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         val queueIndex = queue.indexOfFirst { it.id == video.id }
-        _now.value = NowPlaying(video = video, queue = queue, queueIndex = queueIndex)
+        requestedStart = startMs
+        // Schon jetzt: Wer beim Laden auf Pause drückt (Benachrichtigung, Mini-Player), will danach keinen Ton
+        player.playWhenReady = autoPlay && mayPlay()
+        _now.value = NowPlaying(video = OriginalTitles.known(video), queue = queue, queueIndex = queueIndex)
         // Qualitätswahl von Twitch, Untertitel und Tonspur des vorigen Videos gelten nicht für das nächste
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .clearVideoSizeConstraints()
@@ -493,6 +559,7 @@ object PlayerController {
         }
 
         loadJob = scope.launch {
+            val title = async { OriginalTitles.of(video.id) }
             // SponsorBlock gleich mit dem Stream anfragen (nicht erst danach) – sonst läuft ein Sponsor
             // ganz am Anfang des Videos schon, bevor die Abschnitte da sind
             val settings0 = Library.settings
@@ -505,7 +572,8 @@ object PlayerController {
                     Log.w(TAG, "Keine abspielbaren Streams für ${video.id}, frage YouTube erneut")
                     info = YouTubeRepo.stream(video.url)
                 }
-                val enriched = enrich(video, info)
+                // Meist längst da; auf einen langsamen Titel wartet das Video nicht
+                val enriched = enrich(video, info, withTimeoutOrNull(TITLE_WAIT_MS) { title.await() })
                 val related = YouTubeRepo.relatedOf(info)
                 val live = info.streamType == StreamType.LIVE_STREAM || info.streamType == StreamType.AUDIO_LIVE_STREAM
                 val item = mediaItem(enriched)
@@ -539,11 +607,13 @@ object PlayerController {
                 applyAudioSelection()
                 startSpeed(normal = shorts || live)
                 player.prepare()
-                player.playWhenReady = autoPlay && mayPlay()
+                if (!mayPlay()) player.playWhenReady = false
 
                 val aspect = if (resolved.width > 0 && resolved.height > 0) {
                     resolved.width.toFloat() / resolved.height
                 } else 16f / 9f
+                // Beim Laden kann die Warteschlange gewachsen sein (siehe playList)
+                val before = _now.value?.takeIf { it.video.id == video.id }
                 _now.value = NowPlaying(
                     video = enriched,
                     info = info,
@@ -554,8 +624,8 @@ object PlayerController {
                     related = related,
                     aspect = aspect,
                     isLive = live,
-                    queue = queue,
-                    queueIndex = queueIndex,
+                    queue = before?.queue ?: queue,
+                    queueIndex = before?.queueIndex ?: queueIndex,
                     captions = captions,
                     caption = caption,
                     autoQuality = qualityOverride == null && (resolved.adaptive || resolved.options.size <= 1),
@@ -580,8 +650,17 @@ object PlayerController {
                 throw e
             } catch (t: Throwable) {
                 Log.e(TAG, "Video konnte nicht geladen werden", t)
-                _now.update { n -> n?.copy(loading = false, error = YouTubeRepo.errorText(t)) }
-                if (isOffline(t)) whenOnline(video.id) { load(video, startMs, shorts, queue, autoPlay) }
+                val n = _now.value
+                val instead = if (skip != 0 && n != null && YouTubeRepo.isUnavailable(t)) n.queue.getOrNull(n.queueIndex + skip) else null
+                if (instead != null && n != null) {
+                    _messages.tryEmit("Übersprungen, nicht verfügbar: ${n.video.title}")
+                    load(instead, null, false, n.queue, skip = skip)
+                    return@launch
+                }
+                // Geplanter Stream: gleich dazu sagen, wann es losgeht
+                val at = video.uploadedAt?.takeIf { video.notStarted }?.let { "\n" + Fmt.scheduled(it) }.orEmpty()
+                _now.update { n -> n?.copy(loading = false, error = YouTubeRepo.errorText(t) + at) }
+                if (isOffline(t)) whenOnline(video.id) { load(video, startMs, shorts, _now.value?.queue ?: queue, autoPlay) }
             }
         }
     }
@@ -597,6 +676,7 @@ object PlayerController {
         val now = SystemClock.elapsedRealtime()
         prefetched.values.removeAll { now - it.at > PREFETCH_TTL_MS || (it.job.isCompleted && it.job.isFailed()) }
         if (prefetched.containsKey(video.url) || _now.value?.video?.url == video.url) return
+        OriginalTitles.request(video.id)
         prefetched[video.url] = Prefetch(scope.async { YouTubeRepo.stream(video.url) }, now)
         while (prefetched.size > PREFETCH_MAX) {
             val oldest = prefetched.keys.first()
@@ -631,8 +711,8 @@ object PlayerController {
         }
     }
 
-    private fun enrich(video: VideoItem, info: StreamInfo): VideoItem = video.copy(
-        title = info.name?.takeIf { it.isNotBlank() } ?: video.title,
+    private fun enrich(video: VideoItem, info: StreamInfo, originalTitle: String?): VideoItem = video.copy(
+        title = originalTitle ?: info.name?.takeIf { it.isNotBlank() } ?: video.title,
         channelName = info.uploaderName?.takeIf { it.isNotBlank() } ?: video.channelName,
         channelUrl = info.uploaderUrl ?: video.channelUrl,
         channelAvatar = info.uploaderAvatars.bestUrl(240) ?: video.channelAvatar,
@@ -642,6 +722,7 @@ object PlayerController {
         uploadedAt = runCatching { info.uploadDate?.instant?.toEpochMilli() }.getOrNull() ?: video.uploadedAt,
         uploadedText = info.textualUploadDate ?: video.uploadedText,
         isLive = info.streamType == StreamType.LIVE_STREAM || info.streamType == StreamType.AUDIO_LIVE_STREAM,
+        isUpcoming = false,
         isShort = video.isShort || info.isShortFormContent,
         verified = info.isUploaderVerified,
     )
@@ -683,7 +764,7 @@ object PlayerController {
             if (p.isLive) player.setMediaSource(source, true) else player.setMediaSource(source, resume)
             startSpeed(normal = p.isLive)
             player.prepare()
-            player.playWhenReady = autoPlay && mayPlay()
+            if (!mayPlay()) player.playWhenReady = false
             _now.value = NowPlaying(
                 video = enriched,
                 loading = false,
@@ -739,7 +820,7 @@ object PlayerController {
         _now.update { it?.copy(height = height) }
     }
 
-    private fun mediaItem(video: VideoItem): MediaItem = MediaItem.Builder()
+    internal fun mediaItem(video: VideoItem): MediaItem = MediaItem.Builder()
         .setMediaId(video.id)
         .setUri(video.url)
         .setMediaMetadata(
@@ -782,10 +863,17 @@ object PlayerController {
             Cast.togglePlay()
             return
         }
-        if (player.playbackState == Player.STATE_ENDED) {
-            player.seekTo(0)
-            player.play()
-        } else if (player.isPlaying) player.pause() else player.play()
+        val n = _now.value
+        when {
+            n?.error != null -> retry()
+            player.playbackState == Player.STATE_ENDED -> {
+                player.seekTo(0)
+                player.play()
+            }
+            // Auch beim Laden und Puffern: Der Knopf zeigt dann „Pause“, tat früher aber nichts
+            player.playWhenReady && player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE -> player.pause()
+            else -> player.play()
+        }
     }
 
     fun seekBy(deltaMs: Long) {
@@ -1054,37 +1142,69 @@ object PlayerController {
         get() = if (_remote.value) Cast.state.value?.hasPrevious == true
         else _now.value?.let { n -> n.queueIndex > 0 } ?: false
 
+    /** Bringt „Weiter“ auf dem Handy etwas? (Nächster Eintrag oder ein ähnliches Video; Shorts wischt man.) */
+    val canSkipNext: Boolean
+        get() = _mode.value == PlayerMode.WATCH && (hasNext || nextRelated() != null)
+
     fun next() {
         if (_remote.value) {
             Cast.next()
             return
         }
+        // In Shorts gibt es kein „Weiter“ (Kopfhörer) – es käme ein normales Video in den Shorts-Player
+        if (_mode.value == PlayerMode.SHORTS) return
         val n = _now.value ?: return
         if (hasNext) {
-            load(n.queue[n.queueIndex + 1], null, false, n.queue)
+            load(n.queue[n.queueIndex + 1], null, false, n.queue, skip = 1)
         } else {
-            nextRelated()?.let { load(it, null, false, emptyList()) }
+            playRelated()
         }
     }
 
+    /**
+     * Zurück. In einer Warteschlange (Playlist) nach 5 s erst an den Anfang, sonst zum vorigen Eintrag. Ohne vorigen
+     * Eintrag gleich zu dem Video, das vorher lief – und nur wenn es keins gibt, an den Anfang des laufenden.
+     */
     fun previous() {
+        val n = _now.value
         if (_remote.value) {
-            Cast.previous()
+            // Der PC kennt nur seine Warteschlange: Einen angetippten Vorschlag hat er als einziges Video bekommen
+            val before = if (hasPrevious || !Cast.connected) null else trail.back(n?.video?.id)
+            if (before != null) castPlay(before.video, before.queue, null) else Cast.previous()
             return
         }
-        val n = _now.value ?: return
-        if (player.currentPosition > 5_000 || !hasPrevious) {
-            player.seekTo(0)
-        } else {
-            load(n.queue[n.queueIndex - 1], null, false, n.queue)
+        if (n == null) return
+        if (hasPrevious) {
+            if (player.currentPosition > 5_000) player.seekTo(0)
+            else load(n.queue[n.queueIndex - 1], null, false, n.queue, skip = -1)
+            return
         }
+        val before = trail.back(n.video.id)
+        if (before != null) load(before.video, null, false, before.queue) else player.seekTo(0)
+    }
+
+    /** Das laufende Video für „Zurück“ merken, bevor [next] es ablöst. */
+    private fun remember(next: VideoItem) {
+        val n = _now.value ?: return
+        if (_mode.value != PlayerMode.WATCH || n.video.id == next.id) return
+        // Ließ sich gar nicht laden: „Zurück“ würde sonst wieder beim Fehler landen
+        if (n.error != null && n.info == null && n.twitch == null) return
+        trail.push(n.video, n.queue)
+    }
+
+    /** Ein ähnliches Video starten (Weiter ohne Warteschlange, Autoplay). */
+    private fun playRelated() {
+        val video = nextRelated() ?: return
+        remember(video)
+        load(video, null, false, emptyList())
     }
 
     private fun nextRelated(): VideoItem? {
         val n = _now.value ?: return null
-        val watched = Library.data.value.history.take(50).map { it.video.id }.toSet()
-        return n.related.firstOrNull { it.id !in watched && !it.isLive && !it.looksLikeShort }
-            ?: n.related.firstOrNull { !it.isLive && (Library.settings.shortsEnabled || !it.looksLikeShort) }
+        val lib = Library.data.value
+        // Der Verlauf kann ausgeschaltet sein – dann weiß nur [trail], was gerade erst lief
+        val watched = lib.history.take(50).map { it.video.id }.toSet()
+        return pickRelated(n.related, lib.settings.shortsEnabled, lib.hidden) { it in watched || trail.contains(it) }
     }
 
     private fun onEnded() {
@@ -1097,8 +1217,8 @@ object PlayerController {
             return
         }
         when {
-            hasNext -> load(n.queue[n.queueIndex + 1], null, false, n.queue)
-            Library.settings.autoplay -> nextRelated()?.let { load(it, null, false, emptyList()) }
+            hasNext -> load(n.queue[n.queueIndex + 1], null, false, n.queue, skip = 1)
+            Library.settings.autoplay -> playRelated()
         }
     }
 
@@ -1127,7 +1247,8 @@ object PlayerController {
         ) {
             retriedVideo = n.video.id
             retriedAt = now
-            load(n.video, player.currentPosition.takeIf { it > 0 }, _mode.value == PlayerMode.SHORTS, n.queue)
+            // Pausiert (z. B. nach Stunden an der Zeitleiste gezogen): neu laden, aber nicht von selbst losspielen
+            load(n.video, player.currentPosition.takeIf { it > 0 }, _mode.value == PlayerMode.SHORTS, n.queue, autoPlay = player.playWhenReady)
             return
         }
         // Frisch geladen und YouTube lehnt die einzelnen Spuren weiter ab (z. B. HTTP 403): über das HLS-Manifest
@@ -1368,7 +1489,7 @@ object PlayerController {
         _remote.value = true
         val resume = startMs ?: resumePosition(video.id, video.durationSec * 1000).takeIf { it > 0 }
         _now.value = NowPlaying(video = video, loading = true, queue = queue, queueIndex = queue.indexOfFirst { it.id == video.id })
-        Cast.play(video, queue, resume)
+        Cast.play(OriginalTitles.known(video), queue.map { OriginalTitles.known(it) }, resume)
         loadRemoteDetails(video, resume ?: 0)
         ensureService()
     }
@@ -1408,6 +1529,8 @@ object PlayerController {
         if (!_remote.value || n == null || n.video.id != rv.id || _mode.value != PlayerMode.WATCH) {
             if (_mode.value == PlayerMode.SHORTS) return // Shorts laufen auf dem Handy weiter
             val wasOpen = _mode.value == PlayerMode.WATCH
+            // Am PC „Zurück“ gedrückt: Das Video hier nicht noch einmal als voriges führen
+            trail.arrived(rv.id)
             stopLocal()
             _remote.value = true
             _mode.value = PlayerMode.WATCH
@@ -1461,9 +1584,10 @@ object PlayerController {
             return
         }
         castDetailsJob = scope.launch {
+            val title = async { OriginalTitles.of(video.id) }
             try {
                 val info = streamInfo(video.url)
-                val enriched = enrich(video, info)
+                val enriched = enrich(video, info, withTimeoutOrNull(TITLE_WAIT_MS) { title.await() })
                 val related = YouTubeRepo.relatedOf(info)
                 val live = info.streamType == StreamType.LIVE_STREAM || info.streamType == StreamType.AUDIO_LIVE_STREAM
                 _now.update { n ->
@@ -1491,6 +1615,7 @@ object PlayerController {
     /** Nichts mehr vom PC anzeigen (PC spielt nichts mehr oder Verbindung getrennt). */
     private fun leaveRemote() {
         castDetailsJob?.cancel()
+        trail.clear()
         _remote.value = false
         _now.value = null
         _mode.value = PlayerMode.NONE

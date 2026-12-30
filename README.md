@@ -41,11 +41,13 @@ Voraussetzung: Android 8.0 oder neuer.
 | **Startseite** | Mischung aus Videos ähnlich zu dem, was du geschaut hast, neuen Videos deiner Abos und Trends. Kategorien: Musik, Gaming, Live, Filme & Trailer, Podcasts. Shorts-Leiste. Beim Laden graue Platzhalter mit Glanz wie in der YouTube-App; auf Tablets und im Querformat als Raster mit runden Karten. Video-Menü (⋮) als Blatt von unten, Seitenwechsel mit sanften Übergängen |
 | **Shorts** | Vollbild zum Hochwischen, Endlosschleife, Mag ich, Kommentare, Teilen, Abonnieren, schwarze Leiste unten, oben Suche und ⋮-Menü (**Kein Interesse** springt weiter, neue Shorts laden), **Zeitleiste zum Ziehen** mit großer Zeitanzeige; die nächsten Shorts sind vorab geladen – oder in den Einstellungen **komplett ausschalten** (Tab, Startseite, Abos, Suche, Kanäle, ähnliche Videos) |
 | **Abos** | Kanäle abonnieren, Abo-Feed mit „Heute“, „Diese Woche“, „Nicht angesehen“. **Import aus Google Takeout** (ZIP/CSV) und NewPipe, Export als JSON |
-| **Video-Seite** | Mini-Player (nach unten wischen), Vollbild beim Drehen, Doppeltippen ±10 s (heller Bogen mit Sekunden), Qualität **automatisch** (passt sich der Leitung an) oder fest bis 4K – **Qualität, Untertitel und Tonspur wechseln ohne Neuladen**, VP9 bevorzugt, wenn das Handy es in Hardware kann –, Geschwindigkeit, Wiederholen, **Schlaf-Timer** (15–120 Minuten oder am Ende des Videos, auch im Hintergrund und beim Streamen auf den PC), **Untertitel** (CC, auf Wunsch automatisch in deiner Sprache), **Tonspur** (Original ist Standard, Synchronfassungen wählbar), **Kapitel** (Kacheln unter dem Video, Lücken im Balken, Name neben der Zeit – antippen öffnet die Kapitelliste), **Vorschaubilder** beim Spulen. Beschreibung, Kapitel und **Kommentare** (Top oder Neueste, Antworten nachladen) öffnen sich unter dem Video, das weiterläuft. Ähnliche Videos, Autoplay (das nächste Video ist vorab geladen) |
+| **Video-Seite** | Mini-Player (nach unten wischen), Vollbild beim Drehen, Doppeltippen ±10 s (heller Bogen mit Sekunden), Qualität **automatisch** (passt sich der Leitung an) oder fest bis 4K – **Qualität, Untertitel und Tonspur wechseln ohne Neuladen**, VP9 bevorzugt, wenn das Handy es in Hardware kann –, Geschwindigkeit, Wiederholen, **Schlaf-Timer** (15–120 Minuten oder am Ende des Videos, auch im Hintergrund und beim Streamen auf den PC), **Untertitel** (CC, auf Wunsch automatisch in deiner Sprache), **Tonspur** (Original ist Standard, Synchronfassungen wählbar), **Kapitel** (Kacheln unter dem Video, Lücken im Balken, Name neben der Zeit – antippen öffnet die Kapitelliste), **Vorschaubilder** beim Spulen. Beschreibung, Kapitel und **Kommentare** (Top oder Neueste, Antworten nachladen) öffnen sich unter dem Video, das weiterläuft. Ähnliche Videos, Autoplay (das nächste Video ist vorab geladen), **„Zurück“ im Player** geht zum vorher gesehenen Video – auch nach einem angetippten Vorschlag |
 | **Gesten** | Gedrückt halten = 2×, im Hochformat nach oben wischen = Vollbild. Im Vollbild: links wischen Helligkeit, rechts Lautstärke, nach unten = Vollbild verlassen, zwei Finger = Zoom, Schloss sperrt den Bildschirm |
 | **Live** | YouTube-Livestreams bis zu einer Stunde zurückspulen, **„● LIVE“** springt wieder an den Live-Rand, Qualität wählbar |
 | **Ambient-Modus** | Im dunklen Design leuchten die Farben des Videos weich unter dem Player – wie in der YouTube-App (abschaltbar unter Einstellungen → Design) |
 | **Community (freiwillig)** | **DeArrow**: Titel und Vorschaubilder ohne Clickbait. **Dislikes anzeigen** (Return YouTube Dislike). Beide unter Einstellungen → Community, standardmäßig aus |
+| **Originaltitel** | Videotitel stehen immer so da, wie der Kanal sie geschrieben hat – nicht in YouTubes Übersetzung |
+| **Zurück & Weiter** | „Zurück“ führt zum Video davor, auch nach einem angetippten Vorschlag – im Player, in der Benachrichtigung und auf dem Sperrbildschirm. Playlists laufen ganz durch (bis 2000 Videos), Gelöschtes und Privates wird übersprungen |
 | **Suche** | Vorschläge, Suchverlauf, Filter (Videos, Kanäle, Playlists), „Meintest du …“ |
 | **Kanäle & Playlists** | Banner, @Name, Abonnenten und Videozahl, Abonnieren, wischbare Reiter (Videos, Shorts, Live, Playlists) mit Sortierung **Neueste / Beliebt / Älteste**, der Kopf klappt beim Scrollen ein. „Alle abspielen“, Zufallsmix |
 | **Du** | Verlauf mit rotem Fortschrittsbalken („Weiter ansehen“) und **Suche**, Später ansehen (mit „Gesehene entfernen“), Videos mit „Mag ich“ |
@@ -203,6 +205,7 @@ bedeutet einmal deinstallieren (vorher Abos exportieren).
 | Bilder | Coil 3 |
 | Werbung im Video | SponsorBlock-API (Abfrage über Hash-Präfix, die Video-ID bleibt privat), parallel zum Stream geladen; Überspringen über Player-Nachrichten genau am Abschnittsanfang |
 | Abos | RSS-Feeds der Kanäle; fallen sie aus, höchstens 25 Kanäle pro Aktualisierung über ihren Videos-Tab |
+| Titel | NewPipe fragt YouTube auf Englisch, Listen enthalten dann übersetzte Titel. Das Original kommt je Kachel aus YouTubes oEmbed-Auskunft, ohne Konto und Cookies (`data/OriginalTitles.kt`) |
 | Community | DeArrow (Titel über Hash-Präfix, Vorschaubilder vom DeArrow-Server) und Return YouTube Dislike – nur wenn eingeschaltet |
 | Twitch | GraphQL-Abfragen wie twitch.tv (ohne Konto mit der Kennung der Fernseher-App), HLS über `usher.ttvnw.net`. Werbeblocker `twitch/TwitchAdBlock.kt`: Kotlin-Fassung von `twitch_worker.js` aus AdBlock GX (Techniken nach [TTV-AB](https://github.com/GosuDRM/TTV-AB), MIT) – eine ExoPlayer-Datenquelle schreibt die Playlists um; werbefreier Proxy nur als Notlösung (nur Playlists mit Twitch-Adressen, ohne Anmeldung, Cookies und Geräte-IDs). Chat über IRC-WebSocket; Raid, Vorhersagen, Umfragen und angepinnte Nachricht über Twitchs Echtzeit-Dienst Hermes (ersatzweise PubSub, `twitch/TwitchEvents.kt`), ohne Anmeldung. Anmeldung per OAuth-Geräteanmeldung (twitch.tv/activate) |
 
@@ -230,8 +233,10 @@ app/src/main/java/de/abilas/gxtube/
 ├── player/
 │   ├── PlayerController.kt          # ein Player für alles: Laden, Qualität, Autoplay, Fortschritt, Streamen
 │   ├── StreamResolver.kt            # Streams → ExoPlayer-Quelle (DASH, automatische Qualität, Untertitel)
+│   ├── WatchTrail.kt                # vorher gelaufene Videos für den Zurück-Knopf
 │   ├── QualitySelection.kt          # feste Qualität und Tonspur ohne Neuladen
 │   ├── YoutubeHttpDataSource.java   # aus NewPipe: passende Header/Parameter für YouTube-Streams
+│   ├── SessionPlayer.kt             # Weiter/Zurück für Benachrichtigung und Sperrbildschirm
 │   └── PlaybackService.kt           # Hintergrundwiedergabe + Benachrichtigung
 └── ui/
     ├── App.kt                       # Navigation, untere Leiste

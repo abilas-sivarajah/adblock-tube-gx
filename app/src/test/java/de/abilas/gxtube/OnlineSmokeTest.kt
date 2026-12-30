@@ -4,9 +4,12 @@ import de.abilas.gxtube.data.Http
 import de.abilas.gxtube.data.Kiosk
 import de.abilas.gxtube.data.ListEntry
 import de.abilas.gxtube.data.NewPipeDownloader
+import de.abilas.gxtube.data.OriginalTitles
 import de.abilas.gxtube.data.PlayerFallback
 import de.abilas.gxtube.data.SearchFilter
 import de.abilas.gxtube.data.YouTubeRepo
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import org.junit.Assume.assumeTrue
 import org.junit.Before
@@ -201,6 +204,21 @@ class OnlineSmokeTest {
         report("Mix") {
             val p = runBlocking { YouTubeRepo.playlist("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ") }
             "\"${p.ref.name}\": ${p.videos.items.size} Videos, weitere: ${p.videos.loadMore != null}"
+        }
+    }
+
+    /** Suche nach Kanälen, die ihre Titel übersetzen lassen: Wie viele kommen übersetzt, und was ist das Original? */
+    @Test
+    fun originalTitles() = runBlocking {
+        listOf("Marcant", "Julien Bam", "MrBeast").forEach { q ->
+            report("Originaltitel $q") {
+                val videos = runBlocking { YouTubeRepo.search(q, SearchFilter.VIDEOS) }.second.items
+                    .mapNotNull { (it as? ListEntry.Video)?.video }
+                val titles = runBlocking { videos.map { async { it to OriginalTitles.of(it.id) } }.awaitAll() }
+                val translated = titles.filter { (v, t) -> t != null && t != v.title }
+                "${videos.size} Videos, ohne Auskunft ${titles.count { it.second == null }}, übersetzt ${translated.size}: " +
+                    translated.take(4).joinToString(" | ") { (v, t) -> "${v.title} → $t" }
+            }
         }
     }
 

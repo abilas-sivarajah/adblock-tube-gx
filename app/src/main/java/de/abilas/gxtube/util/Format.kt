@@ -55,7 +55,8 @@ object Fmt {
     fun ago(epochMillis: Long?, fallback: String? = null): String {
         if (epochMillis == null || epochMillis <= 0) return fallback.orEmpty()
         val diff = (System.currentTimeMillis() - epochMillis) / 1000
-        if (diff < 0) return fallback.orEmpty()
+        // Kleine Abweichung der Uhr – oder ein geplanter Livestream, eine Premiere
+        if (diff < 0) return if (diff > -90) "gerade eben" else scheduled(epochMillis)
         fun unit(v: Long, one: String, many: String) = "vor $v ${if (v == 1L) one else many}"
         return when {
             diff < 60 -> "gerade eben"
@@ -63,10 +64,15 @@ object Fmt {
             diff < 86_400 -> unit(diff / 3600, "Stunde", "Stunden")
             diff < 7 * 86_400 -> unit(diff / 86_400, "Tag", "Tagen")
             diff < 30 * 86_400 -> unit(diff / (7 * 86_400), "Woche", "Wochen")
-            diff < 365 * 86_400 -> unit(diff / (30 * 86_400), "Monat", "Monaten")
+            // 360 bis 364 Tage: noch kein Jahr, aber auch keine „12 Monate“
+            diff < 365 * 86_400 -> unit((diff / (30 * 86_400)).coerceAtMost(11), "Monat", "Monaten")
             else -> unit(diff / (365 * 86_400), "Jahr", "Jahren")
         }
     }
+
+    /** "Geplant für 30.12.26, 20:00" – in der Zeit des Handys. */
+    fun scheduled(epochMillis: Long): String =
+        "Geplant für " + java.text.SimpleDateFormat("dd.MM.yy, HH:mm", Locale.GERMANY).format(java.util.Date(epochMillis))
 
     fun joinDot(vararg parts: String?): String =
         parts.filterNot { it.isNullOrBlank() }.joinToString(" · ")
