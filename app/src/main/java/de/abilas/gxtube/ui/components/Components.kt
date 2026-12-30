@@ -1,5 +1,6 @@
 package de.abilas.gxtube.ui.components
 
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
 import kotlinx.coroutines.launch
@@ -171,8 +172,8 @@ fun DurationBadge(video: VideoItem, modifier: Modifier = Modifier) {
                 .background(YtColors.LiveRed)
                 .padding(horizontal = 4.dp, vertical = 1.dp),
         )
-        video.durationSec > 0 -> Text(
-            text = Fmt.duration(video.durationSec),
+        video.durationSec > 0 || video.notStarted -> Text(
+            text = if (video.notStarted) "Demnächst" else Fmt.duration(video.durationSec),
             color = Color.White,
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
@@ -339,7 +340,10 @@ fun VideoRow(
             }
             Text(
                 // Wird es eng, bricht die Zeile am Punkt um und nicht mitten in „vor 2 Tagen“
-                Fmt.joinDot(Fmt.views(video.viewCount).unbroken(), Fmt.ago(video.uploadedAt, video.uploadedText).unbroken()),
+                Fmt.joinDot(
+                    (if (video.isLive) Fmt.watching(video.viewCount) else Fmt.views(video.viewCount)).unbroken(),
+                    if (video.isLive) null else Fmt.ago(video.uploadedAt, video.uploadedText).unbroken(),
+                ),
                 style = MetaStyle,
                 color = Yt.colors.textSecondary,
                 maxLines = 2,
@@ -775,6 +779,21 @@ fun LoadMoreEffect(state: LazyListState, enabled: Boolean, threshold: Int = 6, o
         snapshotFlow { state.layoutInfo.let { nearEnd(it.visibleItemsInfo.lastOrNull()?.index, it.totalItemsCount, threshold) } }
             .filter { it >= 0 }
             .collect { current() }
+    }
+}
+
+/**
+ * Nach oben, wenn sich [key] ändert (andere Kategorie, neue Suche) – aber nicht schon beim Zurückkommen auf die Seite:
+ * Da soll die Liste stehen, wo man sie verlassen hat.
+ */
+@Composable
+fun ScrollToTopOnChange(key: Any?, state: LazyGridState, condition: () -> Boolean = { true }) {
+    val now = key.toString()
+    var last by rememberSaveable { mutableStateOf(now) }
+    LaunchedEffect(now) {
+        if (last == now) return@LaunchedEffect
+        last = now
+        if (condition()) state.scrollToItem(0)
     }
 }
 

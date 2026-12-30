@@ -1,5 +1,6 @@
 package de.abilas.gxtube.ui.screens
 
+import de.abilas.gxtube.ui.components.ScrollToTopOnChange
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
 import de.abilas.gxtube.ui.components.videoCardPlaceholders
@@ -102,11 +103,13 @@ class HomeViewModel : ViewModel() {
 fun HomeScreen(vm: HomeViewModel = viewModel()) {
     val nav = LocalNav.current
     val listState = rememberLazyGridState()
-    val shorts by ShortsFeed.items.collectAsStateWithLifecycle()
+    val shortsFeed by ShortsFeed.items.collectAsStateWithLifecycle()
     val lib by Library.data.collectAsStateWithLifecycle()
+    // „Kein Interesse“ gilt sofort, auch für schon geladene Shorts
+    val shorts = shortsFeed.filter { it.id !in lib.hidden }
     val videos = vm.list.items.filter { it.id !in lib.hidden }.filterShorts(lib.settings.shortsEnabled)
 
-    LaunchedEffect(vm.category) { listState.scrollToItem(0) }
+    ScrollToTopOnChange(vm.category, listState)
     LoadMoreEffect(listState, enabled = vm.list.hasMore) { vm.list.loadMore() }
 
     CollapsingHeaderLayout(

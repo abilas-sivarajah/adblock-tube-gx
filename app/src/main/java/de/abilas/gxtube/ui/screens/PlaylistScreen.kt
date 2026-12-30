@@ -105,18 +105,18 @@ fun PlaylistScreen(url: String) {
                         Spacer(Modifier.height(12.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             PrimaryPill("Alle abspielen", onClick = {
-                                videos.firstOrNull()?.let { PlayerController.play(it, videos) }
+                                videos.firstOrNull()?.let { PlayerController.playList(it, videos, vm.videos.nextPage) }
                             })
                             PillButton("Zufallsmix", null, {
                                 val shuffled = videos.shuffled()
-                                shuffled.firstOrNull()?.let { PlayerController.play(it, shuffled) }
+                                shuffled.firstOrNull()?.let { PlayerController.playList(it, shuffled, vm.videos.nextPage, shuffle = true) }
                             })
                         }
                     }
                 }
             }
             itemsIndexed(videos, key = { _, v -> v.id }) { i, v ->
-                VideoRow(v, onClick = { PlayerController.play(v, videos) }, index = i + 1)
+                VideoRow(v, onClick = { PlayerController.playList(v, videos, vm.videos.nextPage) }, index = i + 1)
             }
             if (vm.videos.loading) item { LoadingBox() }
             if (!vm.videos.loading && vm.videos.error != null && videos.isEmpty()) {

@@ -47,6 +47,7 @@ Voraussetzung: Android 8.0 oder neuer.
 | **Ambient-Modus** | Im dunklen Design leuchten die Farben des Videos weich unter dem Player – wie in der YouTube-App (abschaltbar unter Einstellungen → Design) |
 | **Community (freiwillig)** | **DeArrow**: Titel und Vorschaubilder ohne Clickbait. **Dislikes anzeigen** (Return YouTube Dislike). Beide unter Einstellungen → Community, standardmäßig aus |
 | **Originaltitel** | Videotitel stehen immer so da, wie der Kanal sie geschrieben hat – nicht in YouTubes Übersetzung |
+| **Zurück & Weiter** | „Zurück“ führt zum Video davor, auch nach einem angetippten Vorschlag – im Player, in der Benachrichtigung und auf dem Sperrbildschirm. Playlists laufen ganz durch (bis 2000 Videos), Gelöschtes und Privates wird übersprungen |
 | **Suche** | Vorschläge, Suchverlauf, Filter (Videos, Kanäle, Playlists), „Meintest du …“ |
 | **Kanäle & Playlists** | Banner, @Name, Abonnenten und Videozahl, Abonnieren, wischbare Reiter (Videos, Shorts, Live, Playlists) mit Sortierung **Neueste / Beliebt / Älteste**, der Kopf klappt beim Scrollen ein. „Alle abspielen“, Zufallsmix |
 | **Du** | Verlauf mit rotem Fortschrittsbalken („Weiter ansehen“) und **Suche**, Später ansehen (mit „Gesehene entfernen“), Videos mit „Mag ich“ |
@@ -235,6 +236,7 @@ app/src/main/java/de/abilas/gxtube/
 │   ├── WatchTrail.kt                # vorher gelaufene Videos für den Zurück-Knopf
 │   ├── QualitySelection.kt          # feste Qualität und Tonspur ohne Neuladen
 │   ├── YoutubeHttpDataSource.java   # aus NewPipe: passende Header/Parameter für YouTube-Streams
+│   ├── SessionPlayer.kt             # Weiter/Zurück für Benachrichtigung und Sperrbildschirm
 │   └── PlaybackService.kt           # Hintergrundwiedergabe + Benachrichtigung
 └── ui/
     ├── App.kt                       # Navigation, untere Leiste

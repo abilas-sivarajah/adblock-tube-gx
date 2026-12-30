@@ -235,4 +235,17 @@ class CastProtocolTest {
         ws.close(1000, null)
         client.dispatcher.executorService.shutdown()
     }
+
+    @Test
+    fun longQueuesKeepTheChosenVideo() {
+        val long = (0 until 1200).map { VideoItem(id = "v$it", title = "") }
+        fun ids(at: Int) = CastProtocol.queueAround(long, "v$at").map { it.id }
+        assertEquals("v0", ids(3).first())
+        // Eintrag 700: Früher gingen nur die ersten 500 an den PC – ohne das gewählte Video
+        assertEquals("v650", ids(700).first())
+        assertEquals(500, ids(700).size)
+        assertEquals("v1199", ids(1199).last())
+        assertEquals(500, ids(1199).size)
+        assertEquals(long.take(500), CastProtocol.queueAround(long.take(500), "v700"))
+    }
 }

@@ -242,7 +242,10 @@ private fun ShortPage(video: VideoItem, current: Boolean) {
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
-                ) { PlayerController.togglePlay() },
+                ) {
+                    // Läuft (noch) ein anderes Video – etwa im Mini-Player –, nicht das pausieren, sondern dieses Short starten
+                    if (n != null) PlayerController.togglePlay() else if (current) PlayerController.playShort(video)
+                },
         )
         if (current && n != null && (n.loading || ps.state == Player.STATE_BUFFERING)) {
             CircularProgressIndicator(color = Color.White, modifier = Modifier.align(Alignment.Center))

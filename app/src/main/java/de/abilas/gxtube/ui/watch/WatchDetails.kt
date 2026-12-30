@@ -635,7 +635,7 @@ private fun DescriptionContent(n: NowPlaying, modifier: Modifier = Modifier) {
             .padding(horizontal = 16.dp)
             .padding(top = 12.dp, bottom = 24.dp + navBottom),
     ) {
-        Text(n.video.title, fontSize = 17.sp, fontWeight = FontWeight.Medium, color = Yt.colors.text)
+        Text(originalTitle(n.video), fontSize = 17.sp, fontWeight = FontWeight.Medium, color = Yt.colors.text)
         Spacer(Modifier.height(16.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
             Stat(Fmt.count(n.info?.likeCount ?: -1L).ifBlank { "–" }, "„Mag ich“")

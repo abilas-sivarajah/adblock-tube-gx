@@ -33,16 +33,18 @@ class PlaybackService : MediaSessionService() {
             this, 0, open,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        session = MediaSession.Builder(this, PlayerController.player)
+        session = MediaSession.Builder(this, PlayerController.sessionPlayer)
             .setSessionActivity(pending)
             .build()
         scope.launch { PlayerController.remote.collect { updatePlayer(it) } }
+        // „Weiter“ gibt es erst, wenn die ähnlichen Videos da sind; beim Laden zeigt der Player schon das nächste Video
+        scope.launch { PlayerController.now.collect { PlayerController.sessionPlayer.refresh() } }
     }
 
     /** Lokaler Player oder Stellvertreter für den PC – je nachdem, wo das Video läuft. */
     private fun updatePlayer(remote: Boolean) {
         val s = session ?: return
-        val wanted: Player = if (remote) castPlayer ?: CastPlayer().also { castPlayer = it } else PlayerController.player
+        val wanted: Player = if (remote) castPlayer ?: CastPlayer().also { castPlayer = it } else PlayerController.sessionPlayer
         if (s.player !== wanted) s.player = wanted
     }
 

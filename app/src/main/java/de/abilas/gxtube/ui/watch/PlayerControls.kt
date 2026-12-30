@@ -1,5 +1,6 @@
 package de.abilas.gxtube.ui.watch
 
+import de.abilas.gxtube.ui.components.brandedTitle
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -232,7 +233,7 @@ fun PlayerControls(
     fun startBoost() {
         val p = PlayerController.player
         // Live geht nicht schneller als live; beim Streamen steuert der PC
-        if (PlayerController.remote.value || p.isCurrentMediaItemLive || !p.isPlaying) return
+        if (PlayerController.remote.value || PlayerController.now.value?.isLive == true || !p.isPlaying) return
         if (PlayerController.speed.value >= 2f) return
         PlayerController.boostSpeed(2f)
         boost = true
@@ -265,7 +266,7 @@ fun PlayerControls(
                     },
                     onDoubleTap = if (locked) null else { off ->
                         // Live nur mit Zeitfenster (YouTube); den Zustand erst jetzt lesen, er kommt nach dem Laden
-                        if (PlayerController.player.isCurrentMediaItemLive && !ps.liveDvr) return@detectTapGestures
+                        if (PlayerController.now.value?.isLive == true && !ps.liveDvr) return@detectTapGestures
                         val forward = off.x > size.width / 2
                         PlayerController.seekBy(if (forward) 10_000 else -10_000)
                         val prev = seekFeedback
@@ -376,7 +377,7 @@ fun PlayerControls(
                     }
                     if (fullscreen) {
                         Text(
-                            now.video.title,
+                            brandedTitle(now.video),
                             color = Color.White,
                             fontSize = 16.sp,
                             maxLines = 1,

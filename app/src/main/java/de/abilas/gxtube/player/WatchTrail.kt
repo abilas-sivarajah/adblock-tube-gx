@@ -30,5 +30,40 @@ class WatchTrail(private val max: Int = 50) {
         }
     }
 
+    /** [id] läuft jetzt – und nicht über [back]: War es das vorige, ist der PC selbst dorthin zurückgegangen. */
+    fun arrived(id: String) {
+        while (entries.lastOrNull()?.video?.id == id) entries.removeLast()
+    }
+
+    /** Lief [id] vorhin? Autoplay soll nicht zwischen zwei Videos hin und her springen. */
+    fun contains(id: String): Boolean = entries.any { it.video.id == id }
+
     fun clear() = entries.clear()
+}
+
+/**
+ * Warteschlange [queue] (läuft gerade Eintrag [index]) um weitere Einträge verlängern. [shuffle]: Zufallsmix – alles
+ * nach dem laufenden wird mit den neuen zusammen neu gemischt, sonst käme die zweite Seite immer erst am Ende.
+ */
+internal fun extendQueue(queue: List<VideoItem>, index: Int, more: List<VideoItem>, shuffle: Boolean): List<VideoItem> {
+    val known = queue.mapTo(HashSet()) { it.id }
+    val fresh = more.filter { known.add(it.id) }
+    if (fresh.isEmpty()) return queue
+    if (!shuffle) return queue + fresh
+    return queue.take(index + 1) + (queue.drop(index + 1) + fresh).shuffled()
+}
+
+/**
+ * Was Autoplay und „Weiter“ aus den ähnlichen Videos nehmen: möglichst eines, das nicht gerade erst lief ([seen]).
+ * Nie ein laufender oder erst geplanter Livestream und nichts, was als „Kein Interesse“ ausgeblendet ist.
+ */
+internal fun pickRelated(
+    related: List<VideoItem>,
+    shortsEnabled: Boolean,
+    hidden: Set<String>,
+    seen: (String) -> Boolean,
+): VideoItem? {
+    val possible = related.filter { !it.isLive && !it.notStarted && it.id !in hidden }
+    return possible.firstOrNull { !seen(it.id) && !it.looksLikeShort }
+        ?: possible.firstOrNull { shortsEnabled || !it.looksLikeShort }
 }

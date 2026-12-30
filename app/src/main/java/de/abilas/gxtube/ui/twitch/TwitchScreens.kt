@@ -1,5 +1,6 @@
 package de.abilas.gxtube.ui.twitch
 
+import de.abilas.gxtube.ui.components.ScrollToTopOnChange
 import de.abilas.gxtube.ui.components.videoCardPlaceholders
 import de.abilas.gxtube.ui.components.fullWidthItem
 import de.abilas.gxtube.ui.components.AdaptiveVideoGrid
@@ -457,13 +458,11 @@ fun TwitchHomeScreen(vm: TwitchHomeViewModel = viewModel()) {
     val favLogins = lib.twitchFavorites.map { it.login }.toSet()
     // Nur Favoriten zeigen, die noch einen Stern haben (Liste lädt kurz nach)
     val favs = vm.favorites.filter { it.login in favLogins }
-    LaunchedEffect(vm.language) { listState.scrollToItem(0) }
+    ScrollToTopOnChange(vm.language, listState)
     // Favoriten und gefolgte Live-Kanäle laden nach den Kategorien. Die Liste hält ihre Position am
     // ersten sichtbaren Eintrag fest – die neuen Reihen kämen sonst unsichtbar oberhalb dazu
     val topRows = favs.isNotEmpty() to vm.followedLive.isNotEmpty()
-    LaunchedEffect(topRows) {
-        if ((topRows.first || topRows.second) && listState.firstVisibleItemIndex <= 2) listState.scrollToItem(0)
-    }
+    ScrollToTopOnChange(topRows, listState) { (topRows.first || topRows.second) && listState.firstVisibleItemIndex <= 2 }
 
     CollapsingHeaderLayout(
         headerHeight = 100.dp,

@@ -10,6 +10,7 @@ import androidx.media3.common.SimpleBasePlayer
 import androidx.media3.common.util.UnstableApi
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import de.abilas.gxtube.player.PlayerController
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
@@ -111,8 +112,9 @@ class CastPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
 
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
         when (seekCommand) {
-            COMMAND_SEEK_TO_NEXT, COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> Cast.next()
-            COMMAND_SEEK_TO_PREVIOUS, COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> Cast.previous()
+            // Wie die Knöpfe in der App: „Zurück“ führt auch zu einem Video, das der PC nicht (mehr) in der Liste hat
+            COMMAND_SEEK_TO_NEXT, COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> PlayerController.next()
+            COMMAND_SEEK_TO_PREVIOUS, COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> PlayerController.previous()
             COMMAND_SEEK_BACK -> Cast.seekBy(-10_000)
             COMMAND_SEEK_FORWARD -> Cast.seekBy(10_000)
             else -> Cast.seek(positionMs)

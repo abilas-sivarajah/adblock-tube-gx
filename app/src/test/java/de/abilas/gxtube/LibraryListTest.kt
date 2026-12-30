@@ -32,4 +32,14 @@ class LibraryListTest {
         assertFalse(HistoryEntry(list[0], 0, positionMs = 89_000, durationMs = 100_000).finished)
         assertTrue(HistoryEntry(list[0], 0, positionMs = 90_000, durationMs = 100_000).finished)
     }
+
+    @Test
+    fun searchFindsTheTitleShown() {
+        // Gemerkt wurde die englische Übersetzung, angezeigt wird das Original
+        val translated = listOf(video("ddddddddddd", "I was ATTACKED", "Kanal"))
+        val titles = mapOf("ddddddddddd" to "Ich wurde ANGEGRIFFEN", "eeeeeeeeeee" to null)
+        assertEquals(translated, translated.matching("angegriffen", titles))
+        assertEquals(translated, translated.matching("attacked", titles))
+        assertEquals(emptyList<VideoItem>(), translated.matching("null", titles))
+    }
 }

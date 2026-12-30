@@ -1,5 +1,6 @@
 package de.abilas.gxtube.ui.watch
 
+import de.abilas.gxtube.ui.components.brandedTitle
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -279,7 +280,7 @@ fun WatchOverlay(inPip: Boolean, fullscreen: Boolean) {
             // Mini-Player: Titel + Knöpfe
             if (p < 0.3f) {
                 MiniBar(
-                    title = n.video.title,
+                    title = brandedTitle(n.video),
                     channel = if (remote) "Wird auf ${Cast.device?.name ?: "dem PC"} abgespielt" else n.video.channelName,
                     modifier = Modifier
                         .padding(start = playerW)
