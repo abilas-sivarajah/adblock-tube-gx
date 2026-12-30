@@ -169,8 +169,11 @@ object Account {
 
     // ------------------------------------------------------------ Listen von YouTube
 
+    /** [json]: das Stück der Antwort, aus dem [extractor] liest. */
+    private class FoundVideo(val extractor: StreamInfoItemExtractor, val json: JsonObject)
+
     private class Found(
-        val videos: MutableList<StreamInfoItemExtractor> = mutableListOf(),
+        val videos: MutableList<FoundVideo> = mutableListOf(),
         val channels: MutableList<JsonObject> = mutableListOf(),
         var continuation: String? = null,
     )
@@ -184,12 +187,12 @@ object Account {
                     when {
                         obj != null && (key == "videoRenderer" || key == "gridVideoRenderer" ||
                             key == "playlistVideoRenderer" || key == "compactVideoRenderer") ->
-                            found.videos += YoutubeStreamInfoItemExtractor(obj, parser)
+                            found.videos += FoundVideo(YoutubeStreamInfoItemExtractor(obj, parser), obj)
                         obj != null && key == "lockupViewModel" &&
                             obj.getString("contentType") == "LOCKUP_CONTENT_TYPE_VIDEO" ->
-                            found.videos += YoutubeStreamInfoItemLockupExtractor(obj, parser)
+                            found.videos += FoundVideo(YoutubeStreamInfoItemLockupExtractor(obj, parser), obj)
                         obj != null && key == "reelItemRenderer" ->
-                            found.videos += YoutubeReelInfoItemExtractor(obj)
+                            found.videos += FoundVideo(YoutubeReelInfoItemExtractor(obj), obj)
                         obj != null && key == "channelRenderer" -> found.channels += obj
                         obj != null && key == "continuationCommand" && obj.getString("token") != null ->
                             found.continuation = obj.getString("token")
@@ -201,25 +204,36 @@ object Account {
         }
     }
 
-    private fun collect(found: Found): List<VideoItem> {
+    private fun collect(found: Found, language: String): List<VideoItem> {
         val collector = StreamInfoItemsCollector(ServiceList.YouTube.serviceId)
         val items = mutableListOf<StreamInfoItem>()
-        found.videos.forEach { ex -> runCatching { collector.extract(ex) }.getOrNull()?.let(items::add) }
+        found.videos.forEach { v ->
+            val item = runCatching { collector.extract(v.extractor) }.getOrNull() ?: return@forEach
+            // NewPipe versteht nur englische Zahlen: Aus "1,3 Mio. Aufrufe" würde 1, aus "631.469 Aufrufe" 631
+            // (-1 bleibt: keine Aufrufzahl, z. B. bei Premieren)
+            if (item.viewCount >= 0) ViewCounts.parse(ViewCounts.text(v.json), language)?.let { item.viewCount = it }
+            items += item
+        }
         return items.mapNotNull { it.toVideoItem() }.distinctBy { it.id }
     }
 
-    private suspend fun browsePaged(fields: String): Paged<VideoItem> {
-        val json = call("browse", fields)
+    /** Videos und Weiterlade-Token aus einer Antwort in [language] (Sprache aus [context]). */
+    internal fun parseVideos(json: JsonObject, language: String, country: String): Pair<List<VideoItem>, String?> {
         val parser = runCatching {
             TimeAgoPatternsManager.getTimeAgoParserFor(
-                org.schabi.newpipe.extractor.localization.Localization(Library.settings.language, Library.settings.country),
+                org.schabi.newpipe.extractor.localization.Localization(language, country),
             )
         }.getOrNull()
         val found = Found()
         walk(json, found, parser)
-        val token = found.continuation
+        return collect(found, language) to found.continuation
+    }
+
+    private suspend fun browsePaged(fields: String): Paged<VideoItem> {
+        val s = Library.settings
+        val (videos, token) = parseVideos(call("browse", fields), s.language, s.country)
         return Paged(
-            collect(found),
+            videos,
             token?.let { t -> suspend { browsePaged(""""continuation":${quote(t)}""") } },
         )
     }

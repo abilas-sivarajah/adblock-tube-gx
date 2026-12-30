@@ -49,6 +49,46 @@ object YtJson {
     }?.trim()?.takeIf { it.isNotEmpty() }
 }
 
+/**
+ * Aufrufzahlen so, wie YouTube sie in der eingestellten Sprache schreibt ("1,3 Mio. Aufrufe", "631.469 Aufrufe").
+ * Gebraucht, wo die Antwort nicht auf Englisch kommt – NewPipe selbst liest nur "1.3M views".
+ */
+object ViewCounts {
+    private class Style(val decimal: Char, val units: Map<String, Double>)
+
+    /** Die Sprachen aus den Einstellungen. Achtung: "B" heißt auf Englisch Milliarde, auf Türkisch Tausend. */
+    private val styles = mapOf(
+        "de" to Style(',', mapOf("tsd" to 1e3, "mio" to 1e6, "mrd" to 1e9)),
+        "en" to Style('.', mapOf("k" to 1e3, "m" to 1e6, "b" to 1e9)),
+        "tr" to Style(',', mapOf("b" to 1e3, "bin" to 1e3, "mn" to 1e6, "mr" to 1e9)),
+        "ta" to Style('.', mapOf("ஆ" to 1e3, "மி" to 1e6, "பி" to 1e9)),
+    )
+
+    /** Zahl (auch mit Trennzeichen) und das Wort dahinter – dazwischen steht oft ein geschütztes Leerzeichen. */
+    private val NUMBER = Regex("""(\d+(?:[.,]\d+)*)[\s\u00A0\u202F]*([\p{L}\p{M}]*)""")
+
+    /** null: keine Zahl im Text ("Keine Aufrufe") oder unbekannte Sprache. */
+    fun parse(text: String?, language: String): Long? {
+        val style = styles[language] ?: return null
+        val m = NUMBER.find(text ?: return null) ?: return null
+        val number = m.groupValues[1].filter { it.isDigit() || it == style.decimal }.replace(',', '.').toDoubleOrNull() ?: return null
+        return Math.round(number * (style.units[m.groupValues[2].lowercase()] ?: 1.0))
+    }
+
+    /** Text mit den Aufrufen aus einem Video-Eintrag – an denselben Stellen, an denen NewPipe ihn sucht. */
+    fun text(video: JsonObject): String? {
+        // Heutige Kacheln (lockupViewModel): letzte Zeile, erster Teil
+        val rows = video.getObject("metadata").getObject("lockupMetadataViewModel").getObject("metadata")
+            .getObject("contentMetadataViewModel").getArray("metadataRows")
+            .mapNotNull { row -> (row as? JsonObject)?.takeIf { it.has("metadataParts") }?.getArray("metadataParts") }
+        if (rows.isNotEmpty()) return YtJson.text(rows.last().getObject(0).get("text"))
+        // Ältere Einträge; "videoInfo" steht in Playlists: Aufrufe, Punkt, Datum
+        return YtJson.text(video.get("viewCountText"))
+            ?: video.getObject("videoInfo").getArray("runs").getObject(0).getString("text")
+            ?: YtJson.text(video.get("shortViewCountText"))
+    }
+}
+
 /** Sortierung einer Kanal-Liste ("Neueste", "Beliebt", "Älteste") – wie das Menü auf youtube.com. */
 data class ChannelSort(val label: String, val token: String, val selected: Boolean)
 
