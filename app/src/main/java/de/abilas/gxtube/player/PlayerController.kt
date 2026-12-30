@@ -235,6 +235,9 @@ object PlayerController {
     private class Prefetch(val job: Deferred<StreamInfo>, val at: Long)
     private val prefetched = LinkedHashMap<String, Prefetch>()
 
+    /** Vorher gelaufene Videos – dorthin führt „Zurück“, wenn es in der Warteschlange kein vorheriges gibt. */
+    private val trail = WatchTrail()
+
     val player: ExoPlayer by lazy { createPlayer() }
 
     private val _twitchCover = MutableStateFlow<TwitchAdState.Cover?>(null)
@@ -390,6 +393,7 @@ object PlayerController {
     // ------------------------------------------------------------ Starten / Beenden
 
     fun play(video: VideoItem, queue: List<VideoItem> = emptyList(), startMs: Long? = null) {
+        remember(video)
         if (Cast.connected) {
             castPlay(video, queue, startMs)
             return
@@ -416,6 +420,7 @@ object PlayerController {
             return
         }
         _mode.value = PlayerMode.SHORTS
+        trail.clear()
         fullscreen.value = false
         qualityOverride = null
         load(video, 0, shorts = true, queue = emptyList())
@@ -432,6 +437,7 @@ object PlayerController {
             return
         }
         saveProgress()
+        trail.clear()
         repeatVideo = null
         onlineJob?.cancel()
         loadJob?.cancel()
@@ -1063,21 +1069,46 @@ object PlayerController {
         if (hasNext) {
             load(n.queue[n.queueIndex + 1], null, false, n.queue)
         } else {
-            nextRelated()?.let { load(it, null, false, emptyList()) }
+            playRelated()
         }
     }
 
+    /**
+     * Zurück. In einer Warteschlange (Playlist) nach 5 s erst an den Anfang, sonst zum vorigen Eintrag. Ohne vorigen
+     * Eintrag gleich zu dem Video, das vorher lief – und nur wenn es keins gibt, an den Anfang des laufenden.
+     */
     fun previous() {
+        val n = _now.value
         if (_remote.value) {
-            Cast.previous()
+            // Der PC kennt nur seine Warteschlange: Einen angetippten Vorschlag hat er als einziges Video bekommen
+            val before = if (hasPrevious || !Cast.connected) null else trail.back(n?.video?.id)
+            if (before != null) castPlay(before.video, before.queue, null) else Cast.previous()
             return
         }
-        val n = _now.value ?: return
-        if (player.currentPosition > 5_000 || !hasPrevious) {
-            player.seekTo(0)
-        } else {
-            load(n.queue[n.queueIndex - 1], null, false, n.queue)
+        if (n == null) return
+        if (hasPrevious) {
+            if (player.currentPosition > 5_000) player.seekTo(0)
+            else load(n.queue[n.queueIndex - 1], null, false, n.queue)
+            return
         }
+        val before = trail.back(n.video.id)
+        if (before != null) load(before.video, null, false, before.queue) else player.seekTo(0)
+    }
+
+    /** Das laufende Video für „Zurück“ merken, bevor [next] es ablöst. */
+    private fun remember(next: VideoItem) {
+        val n = _now.value ?: return
+        if (_mode.value != PlayerMode.WATCH || n.video.id == next.id) return
+        // Ließ sich gar nicht laden: „Zurück“ würde sonst wieder beim Fehler landen
+        if (n.error != null && n.info == null && n.twitch == null) return
+        trail.push(n.video, n.queue)
+    }
+
+    /** Ein ähnliches Video starten (Weiter ohne Warteschlange, Autoplay). */
+    private fun playRelated() {
+        val video = nextRelated() ?: return
+        remember(video)
+        load(video, null, false, emptyList())
     }
 
     private fun nextRelated(): VideoItem? {
@@ -1098,7 +1129,7 @@ object PlayerController {
         }
         when {
             hasNext -> load(n.queue[n.queueIndex + 1], null, false, n.queue)
-            Library.settings.autoplay -> nextRelated()?.let { load(it, null, false, emptyList()) }
+            Library.settings.autoplay -> playRelated()
         }
     }
 
@@ -1491,6 +1522,7 @@ object PlayerController {
     /** Nichts mehr vom PC anzeigen (PC spielt nichts mehr oder Verbindung getrennt). */
     private fun leaveRemote() {
         castDetailsJob?.cancel()
+        trail.clear()
         _remote.value = false
         _now.value = null
         _mode.value = PlayerMode.NONE
